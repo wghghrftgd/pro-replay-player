@@ -74,7 +74,7 @@ def main():
         return 0
 
     import play
-    play.repair_replay_buttons(only_if_orphaned=True)   # in case a replay was killed
+    play.repair_replay_buttons(only_if_orphaned=True)   # in case a replay of version <= 1.2 was killed
     import gui
     app = gui.setup_app()
 
@@ -89,6 +89,7 @@ def main():
     if not d:
         return 0
     Paths.set(d)
+    play.fix_replay_buttons_once(d)
     return gui.run(args.files)
 
 

@@ -72,30 +72,52 @@ def _set_replay_buttons(widget_cfg, value):
         pass
 
 
-def _disable_replay_buttons(widget_cfg):
+def _enable_seek_widget(widget_cfg):
+    """Our widget must be switched on, even if BAR has it stored as off (0) in its widget list.
+    (BAR's own "Replay buttons" are not touched here: the widget says it replaces them, so BAR itself
+    switches them off while it runs and back on once it is gone.)"""
     if not os.path.isfile(widget_cfg):
         return
     try:
         wc = _read(widget_cfg)
-    except OSError:
-        return
-    m = re.search(_RB, wc)
-    # Remember the original value first. If a mark is already there (an earlier replay was killed),
-    # that one is the real original; the 0 in the file is our own.
-    if m and not os.path.isfile(REPLAY_BUTTONS_MARK):
-        try:
-            os.makedirs(core.APP_DIR, exist_ok=True)
-            _write(REPLAY_BUTTONS_MARK, f'{m.group(2)}\n{widget_cfg}\n{os.getpid()}\n')
-        except OSError:
-            return          # can't remember it -> don't touch BAR's setting
-    wc2 = re.sub(_RB, lambda m: m.group(1) + '0', wc)
-    # Our widget must be switched on, even if BAR has it stored as off (0) in its widget list.
-    wc2 = re.sub(r'(\["PRO Replay Player Seek"\]\s*=\s*)0\b', r'\g<1>999', wc2)
-    if wc2 != wc:
-        try:
+        wc2 = re.sub(r'(\["PRO Replay Player Seek"\]\s*=\s*)0\b', r'\g<1>999', wc)
+        if wc2 != wc:
             _write(widget_cfg, wc2)
-        except OSError:
-            pass
+    except OSError:
+        pass
+
+
+def _bar_running():
+    """Whether a BAR game/lobby (spring) is running right now."""
+    try:
+        if os.name == 'nt':
+            out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq spring.exe', '/NH'], capture_output=True,
+                                 text=True, timeout=10, creationflags=0x08000000).stdout
+            return 'spring.exe' in out.lower()
+        return subprocess.run(['pgrep', '-x', 'spring'], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True     # unknown: better not touch BAR's files
+
+
+REPLAY_BUTTONS_FIXED = os.path.join(core.APP_DIR, 'replay_buttons_fixed.txt')
+
+
+def fix_replay_buttons_once(data_dir):
+    """Versions up to 1.2 switched BAR's "Replay buttons" off in BYAR.lua during a replay. If BAR was
+    running at the same time, it could save that off-state for good. Switch them back on, once."""
+    if os.path.isfile(REPLAY_BUTTONS_FIXED) or _bar_running():
+        return      # (a running BAR would write its own copy back when it quits: try again next time)
+    widget_cfg = os.path.join(data_dir, 'LuaUI', 'Config', 'BYAR.lua')
+    try:
+        wc = _read(widget_cfg)
+        if not re.search(r'\[?"?Replay buttons"?\]?\s*=\s*"', wc):     # not switched off by a replacing widget
+            wc2 = re.sub(r'(\["Replay buttons"\]\s*=\s*)0\b', r'\g<1>1', wc)
+            if wc2 != wc:
+                _write(widget_cfg, wc2)
+        os.makedirs(core.APP_DIR, exist_ok=True)
+        _write(REPLAY_BUTTONS_FIXED, 'done\n')
+    except OSError:
+        pass
 
 
 def _alive(pid):
@@ -152,11 +174,8 @@ def play(replay):
     if os.path.isdir(lua_config):
         shutil.copytree(lua_config, backup_cfg)
 
-    # Our seek widget has its own speed buttons: switch BAR's "Replay buttons" off for this replay only.
-    # The original value is remembered in a file next to this app, so it is put back even if this
-    # process is killed (see repair_replay_buttons, which also runs when the app starts).
     widget_cfg = os.path.join(lua_config, 'BYAR.lua')
-    _disable_replay_buttons(widget_cfg)
+    _enable_seek_widget(widget_cfg)
 
     # Jumping forward uses the engine's "skip"; jumping back writes a request file and quits,
     # and the replay is restarted and skipped to that time.

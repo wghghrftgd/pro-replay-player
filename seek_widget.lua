@@ -7,6 +7,9 @@ function widget:GetInfo()
 		license = "MIT",
 		layer   = 1000000,
 		enabled = true,
+		-- Has its own speed buttons: BAR switches its "Replay buttons" off while this widget is there
+		-- and back on by itself once it is gone (newer game versions; older ones show both).
+		replaces = "Replay buttons",
 	}
 end
 
