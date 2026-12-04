@@ -1000,10 +1000,7 @@ class MainWindow(QMainWindow):
         self.load_list()
 
     def _bar_icon(self):
-        if core.IS_WIN:
-            exe = os.path.join(Paths.bar_root() or '', 'Beyond-All-Reason.exe')
-            if os.path.isfile(exe):
-                return QFileIconProvider().icon(QFileInfo(exe))
+        # The app's own logo (title bar, taskbar, Alt+Tab)
         ico = core.resource_path('icon.png')
         return QIcon(ico) if os.path.isfile(ico) else None
 
@@ -2008,8 +2005,18 @@ def run(files):
 
 
 def setup_app():
+    if core.IS_WIN:
+        # Own taskbar entry with our logo (otherwise it can show Python's icon when run from source)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('PRO.ReplayPlayer')
+        except Exception:
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(core.APP_NAME)
+    ico = core.resource_path('icon.png')
+    if os.path.isfile(ico):
+        app.setWindowIcon(QIcon(ico))
     app.setStyle('Fusion')
     pal = QPalette()
     for role, c in ((QPalette.Window, BG), (QPalette.WindowText, FG), (QPalette.Base, INPUT),

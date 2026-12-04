@@ -1,3 +1,5 @@
+<img src="docs/logo.png" width="96" align="right" alt="">
+
 # PRO Replay Player
 
 A replay browser and player for [Beyond All Reason](https://www.beyondallreason.info/) (BAR), for Windows and Linux.
