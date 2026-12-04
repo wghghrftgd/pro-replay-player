@@ -13,7 +13,7 @@ A replay browser and player for [Beyond All Reason](https://www.beyondallreason.
 - **Map preview** – map picture with everyone's start position, teams and OS.
 - **Plays any replay** – the right engine, map and game version are downloaded automatically
   (with a progress bar, also in the Windows taskbar).
-- **Seek in replays** – an in-game timeline to jump forward to any point of the replay.
+- **Seek in replays** – an in-game timeline-widget to jump forward to any point of the replay.
   Ctrl + drag moves it, Ctrl + mouse wheel resizes it.
 - **Leaves your BAR setup alone** – settings that older engines change are backed up before
   a replay and restored afterwards. The timeline widget only exists while the replay runs.
