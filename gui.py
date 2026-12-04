@@ -1,0 +1,2035 @@
+"""PRO Replay Player - window (PySide6 / Qt)."""
+import bisect
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import types
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QSize, QUrl, QEvent, QFileInfo, QDate, Signal
+from PySide6.QtGui import (QColor, QPainter, QPixmap, QFont, QFontMetrics, QPen, QDesktopServices, QIcon,
+                           QGuiApplication, QPalette, QTextCharFormat)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+                               QPushButton, QLabel, QLineEdit, QComboBox, QCheckBox, QTreeWidget,
+                               QTreeWidgetItem, QHeaderView, QSplitter, QStackedWidget, QListWidget,
+                               QStyledItemDelegate, QStyle, QMenu, QMessageBox, QFileDialog, QCompleter,
+                               QFileIconProvider, QAbstractItemView, QFrame, QProgressBar, QCalendarWidget,
+                               QWidgetAction)
+
+import core
+from core import Paths, API
+
+# ---------------------------------------------------------------- look
+BG = QColor(24, 26, 31)
+PANEL = QColor(34, 37, 44)
+INPUT = QColor(44, 48, 56)
+ACCENT = QColor(242, 166, 60)
+FG = QColor(230, 230, 230)
+MUTED = QColor(150, 155, 165)
+SEL = QColor(92, 70, 36)
+GREEN = QColor(70, 180, 80)
+WON = QColor(90, 200, 90)
+LOST = QColor(230, 90, 80)
+TEAM_COLORS = [QColor(60, 200, 60), QColor(225, 60, 50), QColor(60, 120, 235), QColor(235, 200, 40),
+               QColor(200, 80, 225), QColor(40, 200, 200), QColor(240, 140, 40), QColor(200, 200, 200)]
+FACTION_TINT = {'armada': QColor(40, 110, 240), 'cortex': QColor(220, 30, 30),
+                'legion': QColor(40, 200, 40), 'random': QColor(200, 200, 200)}
+MODES = {'All modes': '','Duel (1v1)': 'duel', 'Small team': 'team-small', 'Large team': 'team-large', 'FFA': 'ffa'}
+ROLE = Qt.UserRole + 1
+
+
+def css(c):
+    return f'rgb({c.red()},{c.green()},{c.blue()})'
+
+
+LINE = QColor(62, 67, 77)
+CARD2 = QColor(40, 44, 52)      # team cards inside the preview
+PILL_WON = QColor(48, 112, 62)
+PILL_LOST = QColor(138, 52, 46)
+
+STYLE = f"""
+QMainWindow, QWidget#central {{ background: {css(BG)}; }}
+QWidget {{ color: {css(FG)}; }}
+QLabel {{ background: transparent; }}
+QLabel[muted="true"] {{ color: {css(MUTED)}; }}
+QFrame#card {{ background: {css(PANEL)}; border-radius: 10px; }}
+QFrame#tabbar {{ background: {css(PANEL)}; border-radius: 19px; }}
+QPushButton {{ background: transparent; color: {css(FG)}; border: 1px solid {css(LINE)}; border-radius: 8px;
+              padding: 7px 16px; min-height: 20px; }}
+QPushButton:hover {{ background: {css(INPUT)}; }}
+QPushButton:disabled {{ color: {css(MUTED)}; border-color: {css(INPUT)}; }}
+QPushButton[accent="true"] {{ background: {css(ACCENT)}; color: black; border: 1px solid {css(ACCENT)}; }}
+QPushButton[accent="true"]:hover {{ background: rgb(250,186,90); }}
+QPushButton[tab="true"] {{ border: none; border-radius: 15px; padding: 6px 18px; color: {css(MUTED)}; }}
+QPushButton[tab="true"]:hover {{ color: {css(FG)}; background: transparent; }}
+QPushButton[tab="true"][active="true"] {{ background: {css(LINE)}; color: {css(FG)}; }}
+QLineEdit, QComboBox {{ background: {css(INPUT)}; color: {css(FG)}; border: 1px solid {css(LINE)};
+                        border-radius: 15px; padding: 5px 12px; min-height: 20px; }}
+QLineEdit:focus, QComboBox:focus {{ border-color: {css(ACCENT)}; }}
+QComboBox::drop-down {{ border: none; width: 26px; }}
+QComboBox QAbstractItemView {{ background: {css(INPUT)}; color: {css(FG)}; selection-background-color: {css(SEL)};
+                               border: 1px solid {css(LINE)}; }}
+QListWidget {{ background: {css(INPUT)}; color: {css(FG)}; border: 1px solid {css(LINE)}; border-radius: 8px; }}
+QListWidget::item {{ padding: 2px 8px; }}
+QListWidget::item:selected {{ background: {css(SEL)}; }}
+QTreeWidget {{ background: {css(PANEL)}; color: {css(FG)}; border: none; }}
+QHeaderView {{ background: {css(PANEL)}; }}
+QHeaderView::section {{ background: {css(PANEL)}; color: {css(MUTED)}; border: none;
+                        border-bottom: 1px solid {css(LINE)}; padding: 6px 6px; }}
+QSplitter::handle {{ background: {css(BG)}; }}
+QCheckBox {{ color: {css(FG)}; }}
+QToolTip {{ background: {css(PANEL)}; color: {css(FG)}; border: 1px solid {css(LINE)}; }}
+QMenu {{ background: {css(PANEL)}; color: {css(FG)}; border: 1px solid {css(LINE)}; border-radius: 6px; }}
+QMenu::item {{ padding: 5px 18px; }}
+QMenu::item:selected {{ background: {css(SEL)}; }}
+QMenu::item:disabled {{ color: {css(MUTED)}; }}
+QMenu::separator {{ height: 1px; background: {css(LINE)}; margin: 3px 6px; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: rgb(80,85,95); min-height: 24px; border-radius: 3px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: rgb(80,85,95); min-width: 24px; border-radius: 3px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QPushButton[datefield="true"] {{ background: {css(INPUT)}; border-radius: 15px; padding: 5px 14px;
+                                 text-align: left; color: {css(MUTED)}; }}
+QPushButton[datefield="true"][set="true"] {{ color: {css(FG)}; border-color: {css(ACCENT)}; }}
+QMenu#calmenu {{ padding: 4px; border-radius: 8px; }}
+QCalendarWidget QWidget {{ background: {css(INPUT)}; color: {css(FG)}; alternate-background-color: {css(INPUT)}; }}
+QCalendarWidget QAbstractItemView {{ selection-background-color: {css(ACCENT)}; selection-color: black; outline: 0; }}
+QCalendarWidget QAbstractItemView:disabled {{ color: rgb(85,90,100); }}
+QCalendarWidget QToolButton {{ background: transparent; color: {css(FG)}; border: none; padding: 4px 8px;
+                               font-weight: bold; }}
+QCalendarWidget QToolButton:hover {{ background: {css(LINE)}; border-radius: 6px; }}
+QCalendarWidget QToolButton::menu-indicator {{ image: none; }}
+QCalendarWidget QSpinBox {{ background: {css(INPUT)}; color: {css(FG)}; border: none; }}
+QCalendarWidget QWidget#qt_calendar_navigationbar {{ background: {css(PANEL)}; }}
+QProgressBar {{ background: {css(INPUT)}; border: none; border-radius: 4px; }}
+QProgressBar::chunk {{ background: {css(ACCENT)}; border-radius: 4px; }}
+"""
+
+
+class Taskbar:
+    """Progress on the program's taskbar button (Windows only; elsewhere it does nothing)."""
+
+    def __init__(self, window):
+        self.window = window
+        self.tb = None
+        self.last = None
+        if not core.IS_WIN:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [('a', ctypes.c_uint32), ('b', ctypes.c_uint16), ('c', ctypes.c_uint16),
+                            ('d', ctypes.c_ubyte * 8)]
+
+            def guid(s):
+                g = GUID()
+                ctypes.oledll.ole32.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g))
+                return g
+            ole32 = ctypes.oledll.ole32
+            try:
+                ole32.CoInitialize(None)
+            except OSError:
+                pass
+            ptr = ctypes.c_void_p()
+            ole32.CoCreateInstance(ctypes.byref(guid('{56FDF344-FD6D-11d0-958A-006097C9A090}')), None, 1,
+                                   ctypes.byref(guid('{ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf}')), ctypes.byref(ptr))
+            vtbl = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0],
+                               ctypes.POINTER(ctypes.c_void_p))
+            proto = ctypes.WINFUNCTYPE
+            # ITaskbarList3 methods: 3 HrInit, 9 SetProgressValue, 10 SetProgressState
+            proto(ctypes.c_long, ctypes.c_void_p)(vtbl[3])(ptr)
+            self._value = proto(ctypes.c_long, ctypes.c_void_p, wintypes.HWND, ctypes.c_ulonglong,
+                                ctypes.c_ulonglong)(vtbl[9])
+            self._state = proto(ctypes.c_long, ctypes.c_void_p, wintypes.HWND, ctypes.c_int)(vtbl[10])
+            self.tb = ptr
+        except Exception:
+            self.tb = None
+
+    def set(self, pct):
+        """pct 0..100, None = moving (no percentage known), -1 = off."""
+        if not self.tb or pct == self.last:
+            return
+        self.last = pct
+        try:
+            hwnd = int(self.window.winId())
+            if pct == -1:
+                self._state(self.tb, hwnd, 0)           # TBPF_NOPROGRESS
+            elif pct is None:
+                self._state(self.tb, hwnd, 1)           # TBPF_INDETERMINATE
+            else:
+                self._state(self.tb, hwnd, 2)           # TBPF_NORMAL
+                self._value(self.tb, hwnd, int(pct), 100)
+        except Exception:
+            self.tb = None
+
+POOL = ThreadPoolExecutor(8)    # map images, replay details, player list
+WORK = ThreadPoolExecutor(1)    # preparing replays (downloads), one after another
+SEARCH = ThreadPoolExecutor(1)
+
+
+def self_command():
+    """How to start this program again (for the background play process)."""
+    if getattr(sys, 'frozen', False):
+        return [sys.executable]
+    return [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main.py')]
+
+
+def osf(s):
+    return float(s) if s else 0.0
+
+
+def by_os(entries):
+    """Strongest first (players without OS last)."""
+    return sorted(entries, key=lambda p: -osf(p['os']) if p['os'] else 0)
+
+
+def button(text, width=None, accent=False):
+    b = QPushButton(text)
+    if width:
+        b.setMinimumWidth(width)
+    if accent:
+        b.setProperty('accent', True)
+    b.setCursor(Qt.PointingHandCursor)
+    return b
+
+
+def flash(b):
+    """Turns a button green for a moment: shows that a click or double-click was received."""
+    if b.property('flashing'):
+        return
+    b.setProperty('flashing', True)
+    old = b.styleSheet()
+    b.setStyleSheet(f'QPushButton {{ background: {css(GREEN)}; color: black; border: 1px solid {css(GREEN)}; '
+                    f'border-radius: 8px; }}')
+    b.repaint()
+
+    def restore():
+        b.setStyleSheet(old)
+        b.setProperty('flashing', False)
+    QTimer.singleShot(1500, restore)
+
+
+def caption(text):
+    c = QLabel(text)
+    c.setProperty('muted', True)
+    c.setContentsMargins(4, 10, 0, 4)
+    return c
+
+
+def card(*widgets):
+    """Rounded panel around widgets (lists)."""
+    f = QFrame()
+    f.setObjectName('card')
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(6, 6, 6, 6)
+    lay.setSpacing(0)
+    for w in widgets:
+        lay.addWidget(w)
+    return f
+
+
+class DateRange(QPushButton):
+    """One field for the date filter: 'All dates', or e.g. '20.11. – 30.11.2026'.
+    Click: calendar; first click on a day = start, second click = end. Values as 'yyyy-MM-dd' (None = no limit)."""
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.start = self.end = None
+        self.setProperty('datefield', True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumWidth(190)
+        self.clicked.connect(self.open_calendar)
+        self._update()
+
+    def label(self):
+        s, e = self.start, self.end
+        if not s:
+            return 'All dates'
+        if s == e:
+            return s.toString('dd.MM.yyyy')
+        if s.year() == e.year():
+            return f"{s.toString('dd.MM.')} – {e.toString('dd.MM.yyyy')}"
+        return f"{s.toString('dd.MM.yyyy')} – {e.toString('dd.MM.yyyy')}"
+
+    def _update(self):
+        self.setText(self.label())
+        self.setProperty('set', self.start is not None)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_range(self, start, end=None):
+        if start and end and end < start:
+            start, end = end, start
+        self.start, self.end = start, (end or start) if start else None
+        self._update()
+        self.changed.emit()
+
+    def open_calendar(self):
+        menu = self.build_menu()
+        menu.exec(self.mapToGlobal(QPoint(0, self.height() + 4)))
+
+    def build_menu(self):
+        menu = QMenu(self)
+        menu.setObjectName('calmenu')
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(6, 6, 6, 2)
+        bl.setSpacing(6)
+        hint = QLabel('Click the first day')
+        hint.setProperty('muted', True)
+        bl.addWidget(hint)
+        cal = QCalendarWidget()
+        cal.setGridVisible(False)
+        cal.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
+        cal.setHorizontalHeaderFormat(QCalendarWidget.ShortDayNames)
+        cal.setFirstDayOfWeek(Qt.Monday)
+        cal.setMaximumDate(QDate.currentDate())
+        plain = QTextCharFormat()
+        plain.setForeground(FG)
+        for day in (Qt.Saturday, Qt.Sunday):
+            cal.setWeekdayTextFormat(day, plain)
+        d = self.end or QDate.currentDate()
+        cal.setSelectedDate(d)
+        cal.setCurrentPage(d.year(), d.month())
+        cal.setFixedSize(300, 240)
+        bl.addWidget(cal)
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(box)
+        menu.addAction(act)
+        menu.addSeparator()
+        menu.addAction('All dates').triggered.connect(lambda: self.set_range(None))
+
+        def mark(s, e):
+            # Days of the chosen range get a soft orange background
+            cal.setDateTextFormat(QDate(), QTextCharFormat())
+            if not s:
+                return
+            f = QTextCharFormat()
+            f.setBackground(QColor(92, 70, 36))
+            day = s
+            while day <= e:
+                cal.setDateTextFormat(day, f)
+                day = day.addDays(1)
+        mark(self.start, self.end)
+        state = {'first': None}
+
+        def pick(day):
+            if state['first'] is None:
+                state['first'] = day
+                mark(day, day)
+                hint.setText(f"From {day.toString('dd.MM.yyyy')}  –  now click the last day")
+            else:
+                self.set_range(state['first'], day)
+                menu.close()
+        cal.clicked.connect(pick)
+        return menu
+
+    def range(self):
+        s, e = self.start, self.end
+        return (s.toString('yyyy-MM-dd') if s else None, e.toString('yyyy-MM-dd') if e else None)
+
+    def matches(self, date_text):
+        s, e = self.range()
+        day = date_text[:10]
+        return (not s or day >= s) and (not e or day <= e)
+
+
+def filter_box(placeholder, width=None):
+    e = QLineEdit()
+    e.setPlaceholderText(placeholder)
+    e.setClearButtonEnabled(True)
+    if width:
+        e.setFixedWidth(width)
+    return e
+
+
+# ---------------------------------------------------------------- replay lists
+class ReplayList(QTreeWidget):
+    def __init__(self, app, kind):
+        super().__init__()
+        self.app = app
+        self.kind = kind            # 'local' or 'online'
+        self.cols = []
+        self.sort_asc = False
+        self.setRootIsDecorated(False)
+        self.setUniformRowHeights(True)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setAllColumnsShowFocus(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setItemDelegate(ListDelegate(self))
+        h = self.header()
+        h.setStretchLastSection(False)
+        h.setSectionsClickable(True)
+        h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        h.sectionClicked.connect(self._header_click)
+
+    def set_columns(self, defs, flex):
+        """defs: (title, width, key); the 'flex' column takes all remaining width."""
+        self.clear()
+        self.cols = [d[2] for d in defs]
+        self.setColumnCount(len(defs))
+        self.setHeaderLabels([d[0] for d in defs])
+        h = self.header()
+        for i, d in enumerate(defs):
+            self.setColumnWidth(i, d[1])
+            h.setSectionResizeMode(i, QHeaderView.Stretch if d[2] == flex else QHeaderView.Interactive)
+        self.update_date_header()
+
+    def col(self, key):
+        return self.cols.index(key) if key in self.cols else -1
+
+    def _header_click(self, i):
+        # Click the "Date" header: newest first / oldest first
+        if self.cols[i] != 'date':
+            return
+        self.sort_asc = not self.sort_asc
+        self.sort_by_date()
+
+    def sort_by_date(self):
+        self.sortItems(0, Qt.AscendingOrder if self.sort_asc else Qt.DescendingOrder)
+        self.update_date_header()
+
+    def update_date_header(self):
+        if self.cols and self.cols[0] == 'date':
+            self.headerItem().setText(0, 'Date ' + ('▲' if self.sort_asc else '▼'))
+
+    def items(self):
+        return [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+
+
+class ListDelegate(QStyledItemDelegate):
+    """Draws all cells: faction icons and OS next to player names, Won/Lost in colour."""
+
+    def sizeHint(self, option, index):
+        return QSize(50, 24)
+
+    def paint(self, p, option, index):
+        lv = self.parent()
+        app = lv.app
+        item = lv.itemFromIndex(index)
+        tag = item.data(0, ROLE) if item else None
+        b = option.rect
+        p.save()
+        p.fillRect(b, SEL if option.state & QStyle.State_Selected else PANEL)
+        p.setClipRect(b)
+        font = option.font
+        fm = QFontMetrics(font)
+        p.setFont(font)
+        key = lv.cols[index.column()]
+        teams = tag.teams if tag else None
+        flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine
+        if key not in ('players', 'result') or not teams:
+            p.setPen(FG)
+            p.drawText(QRect(b.x() + 6, b.y(), b.width() - 8, b.height()), flags,
+                       fm.elidedText(item.text(index.column()), Qt.ElideRight, b.width() - 8))
+            p.restore()
+            return
+        icon_size = 16
+        iy = b.y() + (b.height() - icon_size) // 2
+        right = b.right()
+
+        def text(t, c, x):
+            p.setPen(c)
+            w = fm.horizontalAdvance(t)
+            p.drawText(QRect(x, b.y(), w + 4, b.height()), flags, t)
+            return x + w
+
+        def icon(fac, x):
+            if not fac:
+                return
+            img = app.icons.get(fac)
+            if img:
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawPixmap(QRect(x, iy, icon_size, icon_size), img)
+            elif fac in FACTION_TINT:
+                p.setRenderHint(QPainter.Antialiasing)
+                p.setPen(Qt.NoPen)
+                p.setBrush(FACTION_TINT[fac])
+                p.drawEllipse(QRect(x + 2, iy + 2, icon_size - 4, icon_size - 4))
+
+        no_plus = tag.preset in ('duel', 'ffa')
+        x = b.x() + 6
+
+        if key == 'result':
+            # Searched players found in this game, in the order of the search field (My Replays: you).
+            is_local = lv.kind == 'local'
+            found = []
+            for ti, team in enumerate(teams):
+                for pl in team:
+                    k = (0 if app.is_me(pl['name']) else -1) if is_local else app.searched_index(pl['name'])
+                    if k >= 0:
+                        found.append((k, ti, pl))
+            found.sort(key=lambda f: (f[0], f[1]))
+            if not found:
+                if is_local:
+                    text('not played', MUTED, x)      # watched or downloaded
+                p.restore()
+                return
+            mi = found[0][1]
+            mates = [f for f in found if f[1] == mi]
+            others = [f for f in found if f[1] != mi]
+            # Won/Lost only when the searched players played together (against each other it says nothing).
+            pill = INPUT
+            if not others:
+                won = tag.won
+                if True in won and mi < len(won):
+                    text('Won', WON, x) if won[mi] else text('Lost', LOST, x)
+                    pill = PILL_WON if won[mi] else PILL_LOST
+                else:
+                    text('–', MUTED, x)
+            x = b.x() + 44
+
+            def group(fs, x, fill):
+                for n, f in enumerate(fs):
+                    if n:
+                        x += 6
+                    if f[2]['faction']:
+                        icon(f[2]['faction'], x)
+                        x += icon_size + 3
+                    if f[2]['os']:
+                        # OS on a rounded badge: green = won, red = lost
+                        w = fm.horizontalAdvance(f[2]['os']) + 14
+                        p.setRenderHint(QPainter.Antialiasing)
+                        p.setPen(Qt.NoPen)
+                        p.setBrush(fill)
+                        p.drawRoundedRect(QRectF(x, b.y() + (b.height() - 18) / 2, w, 18), 9, 9)
+                        p.setPen(FG)
+                        p.drawText(QRect(x, b.y(), w, b.height()), Qt.AlignCenter, f[2]['os'])
+                        x += w
+                return x
+            x = group(mates, x, pill)
+            if others:
+                x = text('  vs  ', MUTED, x)
+                group(others, x, INPUT)
+            p.restore()
+            return
+
+        # ----- all teams in one column: per team the average OS and the strongest players, then "+N"
+        for ti, full in enumerate(teams):
+            if ti:
+                x = text('   vs   ', MUTED, x)
+            vals = [osf(e['os']) for e in full if e['os']]
+            if len(full) > 1 and vals:
+                x = text(f'Ø {sum(vals) / len(vals):.1f}  ', MUTED, x)
+            srt = by_os(full)
+            # Duels and FFA: always all names; team games: the two strongest, then "+N".
+            shown = srt if no_plus or len(full) <= 3 else srt[:2]
+            for pi, pl in enumerate(shown):
+                if pi:
+                    x = text(',  ', MUTED, x)
+                if pl['faction']:
+                    icon(pl['faction'], x)
+                    x += icon_size + 4
+                x = text(pl['name'], FG, x)
+                if pl['os']:
+                    x = text(f" ({pl['os']})", MUTED, x)
+                if x > right:
+                    break
+            hidden = len(full) - len(shown)
+            if hidden > 0:
+                x = text(f'  +{hidden}', MUTED, x)
+            if x > right:
+                break
+        p.restore()
+
+
+# ---------------------------------------------------------------- map preview
+class MapPreview(QWidget):
+    """Map with start boxes and start positions, team tables below (data from the BAR replay database)."""
+
+    def __init__(self, app, is_local):
+        super().__init__()
+        self.app = app
+        self.is_local = is_local
+        self.key = None
+        self.hover = None
+        self.dots = []
+        self.rows = []
+        self.combo_key = None
+        self.sel_team = 0
+        self.filling = False
+        self.setMouseTracking(True)
+        self.setMinimumWidth(250)
+        self.setAutoFillBackground(False)
+        # Games with many players: a dropdown picks which team is listed below the map.
+        self.combo = QComboBox(self)
+        self.combo.setFont(app.preview_font)
+        self.combo.hide()
+        self.combo.currentIndexChanged.connect(self._combo_changed)
+
+    def _combo_changed(self, i):
+        if not self.filling:
+            self.sel_team = max(0, i)
+            self.update()
+
+    def set_key(self, key, url):
+        self.key = key
+        if key:
+            d = self.app.detail_cache.get(key)
+            if d is None:
+                if url:
+                    self.app.start_download('detail', key, url)
+                else:
+                    self.app.detail_cache[key] = False
+            elif d:
+                self.app.request_map_image(d)
+        self.update()
+
+    def is_hit(self, name):
+        return self.app.is_me(name) if self.is_local else self.app.is_searched(name)
+
+    def _hit(self, pos):
+        for q in self.dots:
+            if (q['x'] - pos.x()) ** 2 + (q['y'] - pos.y()) ** 2 <= 100:
+                return q
+        for r in self.rows:
+            if r['rect'].contains(pos):
+                return r
+        return None
+
+    def mouseMoveEvent(self, e):
+        h = self._hit(e.position().toPoint())
+        name = h['name'] if h else None
+        if name != self.hover:
+            self.hover = name
+            self.update()
+
+    def leaveEvent(self, e):
+        if self.hover:
+            self.hover = None
+            self.update()
+
+    def mousePressEvent(self, e):
+        pos = e.position().toPoint()
+        if e.button() == Qt.LeftButton and self.combo.isVisible():
+            # Clicking a player's dot shows that player's team in the dropdown.
+            for q in self.dots:
+                if (q['x'] - pos.x()) ** 2 + (q['y'] - pos.y()) ** 2 <= 100:
+                    if 0 <= q['team'] < self.combo.count():
+                        self.combo.setCurrentIndex(q['team'])
+                    break
+        elif e.button() == Qt.RightButton:
+            h = self._hit(pos)
+            if not h or not h['name'] or core.is_ai_name(h['name'], h.get('uid')):
+                return      # nobody, or an AI ("[BARb]")
+            self.app.player_menu(self, h['name'], h.get('uid'), pos)
+
+    def resizeEvent(self, e):
+        self.update()
+
+    # ---- drawing
+    def paintEvent(self, ev):
+        app = self.app
+        p = QPainter(self)
+        p.fillRect(self.rect(), BG)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(PANEL)
+        p.drawRoundedRect(QRectF(self.rect()), 10, 10)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        self.dots, self.rows = [], []
+        W, H = self.width(), self.height()
+        d, msg = None, None
+        if not self.key:
+            msg = 'Select a replay to see the map and where everyone started.'
+        else:
+            d = app.detail_cache.get(self.key)
+            if d is None:
+                msg = 'Loading…'
+            elif not d:
+                msg = 'No online data for this replay.\n(Offline and bot-only games are not uploaded.)'
+        if msg:
+            self.combo.hide()
+            p.setPen(MUTED)
+            p.setFont(app.font())
+            p.drawText(QRect(16, 0, W - 32, H), Qt.AlignCenter | Qt.TextWordWrap, msg)
+            return
+
+        # Title: map, mode, duration
+        mp = d.get('Map') or {}
+        sub = [core.mode_label(d)]
+        if d.get('durationMs'):
+            sub.append(core.fmt_duration(d['durationMs'] / 1000))
+        p.setFont(app.title_font)
+        p.setPen(FG)
+        p.drawText(QRect(10, 8, W - 20, 24), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(app.title_font).elidedText(str(mp.get('scriptName') or ''), Qt.ElideRight, W - 20))
+        p.setFont(app.font())
+        p.setPen(MUTED)
+        p.drawText(QRect(10, 32, W - 20, 22), Qt.AlignLeft | Qt.AlignVCenter, '   ·   '.join(s for s in sub if s))
+
+        img = app.map_images.get(mp.get('fileName'))
+        mw, mh = float(mp.get('width') or 0), float(mp.get('height') or 0)
+        if not (mw > 0 and mh > 0):
+            mw, mh = (img.width(), img.height()) if img else (1, 1)
+        top = 62
+        all_teams = d.get('AllyTeams') or []
+        ally = [t for t in all_teams if core.players_of(t) or core.ais_of(t)]
+        nT = len(ally)
+        cols = max(1, min(nT, 4))
+        sizes = [len(core.players_of(t)) + len(core.ais_of(t)) for t in ally]
+        maxP, totalP = max(sizes or [0]), sum(sizes)
+        lineH = 19
+        blockH = 34 + maxP * lineH
+        # More than 16 players: one team at a time, chosen in a dropdown
+        use_drop = totalP > 16 and nT > 1
+        if use_drop:
+            cols, blockH = 1, 44 + maxP * lineH
+            if self.combo_key != self.key:
+                self.combo_key = self.key
+                self.filling = True
+                self.combo.clear()
+                sel = 0
+                for i, t in enumerate(ally):
+                    c = TEAM_COLORS[all_teams.index(t) % len(TEAM_COLORS)]
+                    sw = QPixmap(6, 14)
+                    sw.fill(c)
+                    self.combo.addItem(QIcon(sw), self.team_head(t, i))
+                    self.combo.setItemData(i, c, Qt.ForegroundRole)
+                    if any(self.is_hit(pl.get('name')) for pl in core.players_of(t)):
+                        sel = i
+                self.combo.setCurrentIndex(sel)
+                self.sel_team = sel
+                self.filling = False
+            if self.sel_team >= nT:
+                self.sel_team = 0
+        else:
+            self.combo.hide()
+            self.combo_key = None
+        tableH = blockH + 14 if use_drop else (-(-nT // cols) * blockH + 14 if nT else 0)
+        availW, availH = W - 20, H - top - 10 - tableH
+        availH = max(availH, 140)
+        if availW < 50:
+            return
+        scale = min(availW / mw, availH / mh)
+        fw, fh = int(mw * scale), int(mh * scale)
+        fx, fy = 10 + (availW - fw) // 2, top
+        map_rect = QRect(fx, fy, fw, fh)
+        if img:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawPixmap(map_rect, img)
+        else:
+            p.fillRect(map_rect, INPUT)
+            p.setPen(MUTED)
+            p.drawText(map_rect, Qt.AlignCenter, 'No map image available' if img is False else 'Loading map…')
+        p.setRenderHint(QPainter.Antialiasing)
+
+        # Start boxes, one colour per team
+        for ti, t in enumerate(all_teams):
+            c = TEAM_COLORS[ti % len(TEAM_COLORS)]
+            sb = t.get('startBox') or {}
+            if sb.get('left') is not None and sb.get('right') is not None:
+                r = QRectF(fx + sb['left'] * fw, fy + sb['top'] * fh,
+                           (sb['right'] - sb['left']) * fw, (sb['bottom'] - sb['top']) * fh)
+                fill = QColor(c)
+                fill.setAlpha(80)
+                p.fillRect(r, fill)
+                edge = QColor(c)
+                edge.setAlpha(170)
+                p.setPen(QPen(edge, 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(r)
+
+        # Players: a dot in their colour at the start position
+        pfm = QFontMetrics(app.preview_font)
+        dots = []
+        if mp.get('width') and mp.get('height'):
+            elW, elH = mp['width'] * 512.0, mp['height'] * 512.0
+            for t in all_teams:
+                team_no = ally.index(t) if t in ally else -1
+                for pl in core.players_of(t) + core.ais_of(t):
+                    sp = pl.get('startPos')
+                    if not sp:
+                        continue
+                    name = str(pl['name']) if pl.get('name') else f"[{pl.get('shortName')}]"
+                    ic = app.icons.get((pl.get('faction') or '').lower())
+                    rgb = pl.get('rgbColor')
+                    os_ = core.format_skill(pl)
+                    dots.append({'x': fx + sp['x'] / elW * fw, 'y': fy + sp['z'] / elH * fh, 'name': name,
+                                 'icon': ic, 'team': team_no, 'uid': pl.get('userId'),
+                                 'color': QColor(rgb['r'], rgb['g'], rgb['b']) if rgb else FG,
+                                 'rank': (1000 if self.is_hit(name) else 0) + osf(os_),
+                                 'w': (16 if ic else 0) + pfm.horizontalAdvance(name)})
+        self.dots = dots
+        p.setPen(QPen(QColor(0, 0, 0), 1.5))
+        for q in dots:
+            p.setBrush(q['color'])
+            p.drawEllipse(QRectF(q['x'] - 5, q['y'] - 5, 10, 10))
+
+        # Names: strongest (and searched) players first. Each name goes right, left, above or below its dot;
+        # if every spot would overlap another name or dot it is left out (hover the dot or row to see it).
+        taken = [QRectF(q['x'] - 6, q['y'] - 6, 12, 12) for q in dots]
+        for q in sorted(dots, key=lambda q: -q['rank']):
+            for cx, cy in ((q['x'] + 9, q['y'] - 8), (q['x'] - 9 - q['w'], q['y'] - 8),
+                           (q['x'] - q['w'] / 2, q['y'] - 25), (q['x'] - q['w'] / 2, q['y'] + 8)):
+                r = QRectF(cx, cy, q['w'], 16)
+                if r.left() < fx - 2 or r.right() > fx + fw + 2 or r.top() < fy - 2 or r.bottom() > fy + fh + 2:
+                    continue
+                if any(r.intersects(t) for t in taken):
+                    continue
+                self.draw_label(p, q, int(cx), int(cy), False)
+                taken.append(r)
+                break
+
+        # Hovered player: ring around the dot, name on a dark box
+        if self.hover:
+            q = next((q for q in dots if q['name'] == self.hover), None)
+            if q:
+                p.setPen(QPen(QColor(255, 255, 255), 2))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QRectF(q['x'] - 9, q['y'] - 9, 18, 18))
+                lx = int(q['x'] - 12 - q['w']) if q['x'] + 12 + q['w'] > fx + fw else int(q['x'] + 12)
+                self.draw_label(p, q, lx, int(q['y'] - 8), True)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        tables_top = fy + fh + 14
+        if use_drop:
+            g = QRect(10, tables_top, min(360, W - 20), 26)
+            if self.combo.geometry() != g:
+                self.combo.setGeometry(g)
+            if not self.combo.isVisible():
+                self.combo.show()
+            self.draw_tables(p, d, ally, cols, blockH, lineH, tables_top, W, self.sel_team)
+        else:
+            self.draw_tables(p, d, ally, cols, blockH, lineH, tables_top, W)
+
+    @staticmethod
+    def team_head(t, i):
+        """'Team 2   Ø 24.2   ·   Won'"""
+        vals = [osf(core.format_skill(pl)) for pl in core.players_of(t) if core.format_skill(pl)]
+        head = f'Team {i + 1}'
+        if len(vals) > 1:
+            head += f'   Ø {sum(vals) / len(vals):.1f}'
+        if t.get('winningTeam') is True:
+            head += '   ·   Won'
+        return head
+
+    def draw_label(self, p, q, lx, ly, boxed):
+        if boxed:
+            p.fillRect(QRect(lx - 4, ly - 2, int(q['w']) + 8, 20), QColor(20, 22, 26, 230))
+        if q['icon']:
+            p.drawPixmap(QRect(lx, ly, 15, 15), q['icon'])
+        tx = lx + (16 if q['icon'] else 0)
+        p.setFont(self.app.preview_font)
+        r = QRect(tx, ly, int(q['w']) + 10, 16)
+        p.setPen(QColor(0, 0, 0))
+        p.drawText(r.translated(1, 1), Qt.AlignLeft | Qt.AlignVCenter, q['name'])
+        c = q['color']
+        if c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114 < 120:    # dark colours are hard to read
+            c = QColor((c.red() + 255) // 2, (c.green() + 255) // 2, (c.blue() + 255) // 2)
+        p.setPen(c)
+        p.drawText(r, Qt.AlignLeft | Qt.AlignVCenter, q['name'])
+
+    def draw_tables(self, p, d, ally, cols, blockH, lineH, top, W, only=-1):
+        """Team tables below the map: one block per team, players sorted by OS."""
+        app = self.app
+        gap = 24
+        top += 4
+        bw = int((W - 32 - (cols - 1) * gap) / cols)
+        all_teams = d.get('AllyTeams') or []
+        fm = QFontMetrics(app.font())
+        for i, t in enumerate(ally):
+            if only >= 0 and i != only:
+                continue
+            tc = TEAM_COLORS[all_teams.index(t) % len(TEAM_COLORS)]
+            bx = 16 + (i % cols) * (bw + gap)
+            by = top + (i // cols) * blockH
+            if only >= 0:
+                bx, by = 16, top + 18       # below the dropdown, which shows the team header
+            n = len(core.players_of(t)) + len(core.ais_of(t))
+            # Team card: darker rounded box with a bar in the team colour on the left
+            ch = (22 if only < 0 else 0) + n * lineH + 10
+            cy = by - 5 if only < 0 else by + 22 - 6
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(CARD2)
+            p.drawRoundedRect(QRectF(bx - 8, cy, bw + 16, ch), 8, 8)
+            p.setBrush(tc)
+            p.drawRoundedRect(QRectF(bx - 8, cy, 3, ch), 1.5, 1.5)
+            p.setRenderHint(QPainter.Antialiasing, False)
+            entries = [{'name': str(pl.get('name') or ''), 'os': core.format_skill(pl), 'faction': pl.get('faction'),
+                        'color': pl.get('rgbColor'), 'uid': pl.get('userId')} for pl in core.players_of(t)]
+            entries += [{'name': f"[{a.get('shortName')}]", 'os': None, 'faction': a.get('faction'),
+                         'color': a.get('rgbColor'), 'uid': None} for a in core.ais_of(t)]
+            entries.sort(key=lambda e: e['name'])
+            entries = by_os(entries)
+            if only < 0:
+                p.setFont(app.preview_font)
+                p.setPen(tc)
+                p.drawText(QRect(bx, by, bw, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                           QFontMetrics(app.preview_font).elidedText(self.team_head(t, i), Qt.ElideRight, bw))
+            y = by + 22
+            for e in entries:
+                row = QRect(bx - 3, y, bw + 6, lineH)
+                self.rows.append({'name': e['name'], 'rect': row, 'uid': e['uid']})
+                if self.hover == e['name']:
+                    p.fillRect(row, INPUT)
+                c = e['color']
+                p.setRenderHint(QPainter.Antialiasing)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(c['r'], c['g'], c['b']) if c else FG)
+                p.drawEllipse(QRectF(bx + 1, y + 5, 8, 8))
+                p.setRenderHint(QPainter.Antialiasing, False)
+                x = bx + 14
+                ic = app.icons.get((e['faction'] or '').lower())
+                if ic:
+                    p.drawPixmap(QRect(x, y + 2, 15, 15), ic)
+                x += 19
+                osW = 38
+                hit = self.is_hit(e['name'])     # the searched players online, yourself on "My Replays"
+                f = app.bold_font if hit else app.font()
+                p.setFont(f)
+                p.setPen(ACCENT if hit else FG)
+                p.drawText(QRect(x, y, bx + bw - x - osW, lineH), Qt.AlignLeft | Qt.AlignVCenter,
+                           QFontMetrics(f).elidedText(e['name'], Qt.ElideRight, bx + bw - x - osW))
+                if e['os']:
+                    p.setFont(app.font())
+                    p.setPen(MUTED)
+                    p.drawText(QRect(bx + bw - osW, y, osW, lineH), Qt.AlignRight | Qt.AlignVCenter, e['os'])
+                y += lineH
+
+
+# ---------------------------------------------------------------- drop zone
+class DropZone(QLabel):
+    def __init__(self, app):
+        super().__init__('Drop replays here\n(.sdfz)')
+        self.app = app
+        self.setAlignment(Qt.AlignCenter)
+        f = QFont(app.font())
+        f.setPointSize(14)
+        self.setFont(f)
+        self.setFixedHeight(130)
+        self.setCursor(Qt.PointingHandCursor)
+        self.hot = False
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(52, 46, 36) if self.hot else PANEL)
+        p.drawRoundedRect(QRectF(self.rect()), 10, 10)
+        pen = QPen(ACCENT, 1.6)
+        pen.setStyle(Qt.DashLine)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(10, 10, self.width() - 20, self.height() - 20), 8, 8)
+        p.end()
+        super().paintEvent(e)
+
+    def mousePressEvent(self, e):
+        files, _ = QFileDialog.getOpenFileNames(self, 'Open replays', Paths.demos if os.path.isdir(Paths.demos) else '',
+                                                'BAR replays (*.sdfz)')
+        if files:
+            self.app.add_local_replays(files)
+
+
+# ---------------------------------------------------------------- main window
+class MainWindow(QMainWindow):
+    def __init__(self, files=None):
+        super().__init__()
+        self.start_files = files or []
+        self.setWindowTitle(core.APP_NAME)
+        icon = self._bar_icon()
+        if icon:
+            self.setWindowIcon(icon)
+        base = QApplication.font()
+        self.bold_font = QFont(base)
+        self.bold_font.setBold(True)
+        self.preview_font = QFont(base)
+        self.preview_font.setPointSizeF(8.5)
+        self.preview_font.setWeight(QFont.DemiBold)
+        self.title_font = QFont(base)
+        self.title_font.setPointSizeF(11)
+        self.title_font.setWeight(QFont.DemiBold)
+
+        # state
+        self.detail_cache = {}      # key -> replay details, or False when there is no online data
+        self.map_images = {}        # map file name -> QPixmap, or False when there is none
+        self.pending = []           # running downloads: {kind, key, url, future}
+        self.detail_tries = {}
+        self.detail_queue = deque()     # online results whose details are still missing
+        self.local_queue = deque()      # local replays whose details are still missing
+        self.icons = {}
+        self.my_names = set()       # lower case
+        self.my_ids = set()
+        self.name_owner = {}        # searched name (and old names), lower case -> number of the searched player
+        self.id_owner = {}
+        self.searched_count = 0
+        self.player_mode = False
+        self.column_layout = None
+        self.users, self.users_lower = [], []
+        self.users_future = None
+        self.map_names = []
+        self.online_ready = False
+        self.page = 1
+        self.last_query = ''
+        self.size_filter = ''
+        self.search_future = None
+        self.search_more = False
+        self.prep_queue = deque()
+        self.play_queue = deque()
+        self.worker = None
+        self.worker_item = None
+        self.prep_progress = core.Progress()
+        self.starting = None        # time the game was started, until it has loaded
+        self.running = None
+        self.running_name = ''
+
+        self._build()
+        self.setAcceptDrops(True)
+
+        for ms, fn in ((250, self.tick_queue),(150, self.tick_downloads), (700, self.tick_details)):
+            t = QTimer(self)
+            t.timeout.connect(fn)
+            t.start(ms)
+
+        # Load everything before the window becomes visible
+        self.show_page('local')
+        me = core.my_name()
+        if me:
+            self.my_names.add(me.lower())
+        self.icons = {k: QPixmap(v) for k, v in core.extract_faction_icons().items()}
+        self.load_list()
+
+    def _bar_icon(self):
+        if core.IS_WIN:
+            exe = os.path.join(Paths.bar_root() or '', 'Beyond-All-Reason.exe')
+            if os.path.isfile(exe):
+                return QFileIconProvider().icon(QFileInfo(exe))
+        ico = core.resource_path('icon.png')
+        return QIcon(ico) if os.path.isfile(ico) else None
+
+    # ---------------------------------------------------------------- layout
+    def _build(self):
+        central = QWidget()
+        central.setObjectName('central')
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(16, 12, 16, 4)
+        outer.setSpacing(0)
+
+        nav = QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 10)
+        tabbar = QFrame()
+        tabbar.setObjectName('tabbar')
+        tl = QHBoxLayout(tabbar)
+        tl.setContentsMargins(4, 4, 4, 4)
+        tl.setSpacing(2)
+        self.tab_local = button('My Replays')
+        self.tab_online = button('Search Online')
+        for b in (self.tab_local, self.tab_online):
+            b.setProperty('tab', True)
+            tl.addWidget(b)
+        self.tab_local.clicked.connect(lambda: self.show_page('local'))
+        self.tab_online.clicked.connect(lambda: self.show_page('online'))
+        nav.addWidget(tabbar)
+        nav.addStretch(1)
+        outer.addLayout(nav)
+
+        self.pages = QStackedWidget()
+        outer.addWidget(self.pages, 1)
+
+        # ---------- page 1: My Replays
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.split_local = QSplitter(Qt.Horizontal)
+        self.split_local.setHandleWidth(12)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+        self.drop = DropZone(self)
+        ll.addWidget(self.drop)
+        fl = QHBoxLayout()
+        fl.setContentsMargins(0, 10, 0, 0)
+        fl.setSpacing(10)
+        self.local_date = DateRange()
+        self.local_map = filter_box('Filter map')
+        fl.addWidget(self.local_date)
+        fl.addWidget(self.local_map, 1)
+        ll.addLayout(fl)
+        ll.addWidget(caption('Recent replays on this PC (double-click to play)'))
+        self.list = ReplayList(self, 'local')
+        # Same columns as the online search; mode, result and duration come from the online database.
+        self.list.set_columns([('Date', 126, 'date'), ('Mode', 115, 'mode'), ('Map', 200, 'map'),
+                               ('Result', 112, 'result'), ('Duration', 64, 'dur')], 'map')
+        ll.addWidget(card(self.list), 1)
+        self.preview_local = MapPreview(self, True)
+        self.split_local.addWidget(left)
+        self.split_local.addWidget(self.preview_local)
+        self.split_local.setStretchFactor(0, 1)
+        self.split_local.setCollapsible(0, False)
+        self.split_local.setCollapsible(1, False)
+        pl.addWidget(self.split_local, 1)
+        self.btn_play = button('Play', 130)
+        self.btn_folder = button('Open folder', 130)
+        pl.addLayout(self._button_bar([self.btn_folder, self.btn_play]))
+        self.pages.addWidget(page)
+
+        # ---------- page 2: Search Online
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.split_online = QSplitter(Qt.Horizontal)
+        self.split_online.setHandleWidth(12)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+        grid = QHBoxLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(10)
+        self.txt_player = QLineEdit()
+        self.txt_player.setPlaceholderText('Player  (several: separate with commas)')
+        self.cmb_map = QComboBox()
+        self.cmb_map.setEditable(True)
+        self.cmb_map.setInsertPolicy(QComboBox.NoInsert)
+        self.cmb_map.addItem('(all maps)')
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItems(list(MODES))
+        self.btn_search = button('Search', 120, accent=True)
+        self.btn_search.setStyleSheet('QPushButton { border-radius: 16px; }')
+        grid.addWidget(self.txt_player, 36)
+        grid.addWidget(self.cmb_map, 30)
+        grid.addWidget(self.cmb_mode, 20)
+        grid.addWidget(self.btn_search)
+        ll.addLayout(grid)
+        checks = QHBoxLayout()
+        checks.setContentsMargins(4, 10, 0, 0)
+        self.chk_nobots = QCheckBox('No bots')
+        self.chk_nobots.setChecked(True)
+        self.chk_ended = QCheckBox('Only games that ended normally')
+        self.online_date = DateRange()
+        checks.addWidget(self.chk_nobots)
+        checks.addSpacing(16)
+        checks.addWidget(self.chk_ended)
+        checks.addStretch(1)
+        checks.addWidget(self.online_date)
+        ll.addLayout(checks)
+        self.results_caption = caption('Results (double-click: download and play)')
+        ll.addWidget(self.results_caption)
+        self.results = ReplayList(self, 'online')
+        ll.addWidget(card(self.results), 1)
+        self.preview_online = MapPreview(self, False)
+        self.split_online.addWidget(left)
+        self.split_online.addWidget(self.preview_online)
+        self.split_online.setStretchFactor(0, 1)
+        self.split_online.setCollapsible(0, False)
+        self.split_online.setCollapsible(1, False)
+        pl.addWidget(self.split_online, 1)
+        self.btn_more = button('Load more', 120)
+        self.btn_more.setEnabled(False)
+        self.btn_download = button('Download only', 150)
+        self.btn_dlplay = button('Download && play', 170, accent=True)     # '&&' shows one '&'
+        pl.addLayout(self._button_bar([self.btn_more, self.btn_download, self.btn_dlplay]))
+        self.pages.addWidget(page)
+        self.set_result_columns(False)
+
+        # Status line: text, progress bar while a replay is prepared/started, details
+        srow = QWidget()
+        srow.setFixedHeight(30)
+        sl = QHBoxLayout(srow)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(12)
+        self.status = QLabel('Ready.')
+        self.status.setProperty('muted', True)
+        self.status_bar = QProgressBar()
+        self.status_bar.setTextVisible(False)
+        self.status_bar.setFixedSize(260, 8)
+        self.status_bar.hide()
+        self.status_detail = QLabel('')
+        self.status_detail.setProperty('muted', True)
+        sl.addWidget(self.status)
+        sl.addWidget(self.status_bar)
+        sl.addWidget(self.status_detail, 1)
+        outer.addWidget(srow)
+        self.taskbar = Taskbar(self)
+
+        # name suggestions float above the page
+        self.sugg = QListWidget(central)
+        self.sugg.setFocusPolicy(Qt.NoFocus)
+        self.sugg.hide()
+        self.sugg.itemClicked.connect(lambda it: self.select_suggestion(it.text()))
+
+        # events
+        self.btn_play.clicked.connect(lambda: (flash(self.btn_play), self.play_selected_local()))
+        self.list.itemDoubleClicked.connect(lambda *_: (flash(self.btn_play), self.play_selected_local()))
+        self.btn_folder.clicked.connect(self.open_folder)
+        self.btn_search.clicked.connect(lambda: self.search(False))
+        self.btn_more.clicked.connect(lambda: self.search(True))
+        self.btn_download.clicked.connect(lambda: self.add_selected_online(False))
+        self.btn_dlplay.clicked.connect(lambda: (flash(self.btn_dlplay), self.add_selected_online(True)))
+        self.results.itemDoubleClicked.connect(lambda *_: (flash(self.btn_dlplay), self.add_selected_online(True)))
+        self.results.itemSelectionChanged.connect(self.online_selection)
+        self.list.itemSelectionChanged.connect(self.local_selection)
+        self.txt_player.textEdited.connect(lambda *_: self.update_suggestions())
+        self.txt_player.returnPressed.connect(lambda: self.search(False))
+        self.txt_player.installEventFilter(self)
+        self.cmb_map.lineEdit().returnPressed.connect(lambda: self.search(False))
+        self.local_date.changed.connect(lambda: self.apply_filter(self.list))
+        self.local_map.textChanged.connect(lambda *_: self.apply_filter(self.list))
+        self.online_date.changed.connect(lambda: self.apply_filter(self.results))
+
+    def apply_filter(self, lv):
+        """Date range / map filter: hides the rows that do not match."""
+        if lv is self.list:
+            rng, mp = self.local_date, self.local_map.text().strip().lower()
+        else:
+            rng, mp = self.online_date, ''
+        shown = 0
+        for it in lv.items():
+            ok = rng.matches(it.text(0)) and (not mp or mp in it.text(lv.col('map')).lower())
+            it.setHidden(not ok)
+            shown += ok
+        if lv is self.results and self.results.topLevelItemCount():
+            extra = f'{shown} of ' if shown != self.results.topLevelItemCount() else ''
+            self.results_caption.setText(f'{extra}{self.results.topLevelItemCount()} results '
+                                         '(double-click: download and play)')
+
+    @staticmethod
+    def _button_bar(buttons):
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 8, 0, 0)
+        bar.addStretch(1)
+        for b in buttons:
+            bar.addWidget(b)
+        return bar
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if getattr(self, '_shown', False):
+            return
+        self._shown = True
+        w = self.split_local.width()
+        # On "My Replays" the map takes the larger part; online the list has more columns.
+        pw = max(440, int(w * 0.39))
+        self.split_local.setSizes([w - pw, pw])
+        pw = max(400, int(w * 0.33))
+        self.split_online.setSizes([w - pw, pw])
+        if self.start_files:
+            QTimer.singleShot(0, lambda: self.add_local_replays(self.start_files))
+
+    # ---------------------------------------------------------------- pages and status
+    def show_page(self, which):
+        online = which == 'online'
+        self.pages.setCurrentIndex(1 if online else 0)
+        for b, active in ((self.tab_online, online), (self.tab_local, not online)):
+            b.setProperty('active', active)
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if online and not self.online_ready:
+            self.status.setText('Loading maps and players…')
+            self.status.repaint()
+            QApplication.processEvents()
+            self.init_online()
+            self.update_status()
+
+    def update_status(self):
+        """Status line (and taskbar): what is being prepared or started, with a progress bar."""
+        playing = self.running and self.running.poll() is None
+        text, pct, details, busy = None, None, [], False
+        if self.worker:
+            st = self.prep_progress.state
+            text, pct, busy = st['text'], st['pct'], True
+            if pct is not None:
+                details.append(f'{pct} %')
+            if st['detail']:
+                details.append(st['detail'])
+            details.append(f"step {st['step']} of {core.Progress.STEPS}")
+        elif playing and self.starting:
+            text, busy = f'Starting game: {self.running_name}', True
+            details.append(f'step {core.Progress.STEPS} of {core.Progress.STEPS}')
+        extra = []
+        if playing and not self.starting:
+            extra.append(f'Playing: {self.running_name}')
+        waiting = len(self.prep_queue) + len(self.play_queue)
+        if waiting:
+            extra.append(f'{waiting} queued')
+        if self.search_future:
+            extra.append('Searching…')
+        if text is None:
+            text = extra.pop(0) if extra else 'Ready.'
+        self.status.setText(text)
+        self.status.setProperty('muted', not busy)
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+        self.status_detail.setText('   ·   '.join(details + extra))
+        if busy:
+            if pct is None:
+                self.status_bar.setRange(0, 0)      # no percentage known: moving bar
+            else:
+                self.status_bar.setRange(0, 100)
+                self.status_bar.setValue(pct)
+            self.status_bar.show()
+        else:
+            self.status_bar.hide()
+        self.taskbar.set(pct if busy else -1)
+
+    def error(self, text):
+        QMessageBox.warning(self, core.APP_NAME, text)
+
+    # ---------------------------------------------------------------- drag & drop
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+            self.drop.hot = True
+            self.drop.update()
+
+    def dragLeaveEvent(self, e):
+        self.drop.hot = False
+        self.drop.update()
+
+    def dropEvent(self, e):
+        self.drop.hot = False
+        self.drop.update()
+        self.show_page('local')
+        self.add_local_replays([u.toLocalFile() for u in e.mimeData().urls()])
+
+    # ---------------------------------------------------------------- queues: preparing and playing
+    def add_local_replays(self, paths):
+        ok = [os.path.abspath(p) for p in paths if p and p.lower().endswith('.sdfz') and os.path.isfile(p)]
+        if not ok:
+            self.status.setText('No .sdfz file found.')
+            return
+        for p in ok:
+            self.add_prep({'kind': 'local', 'value': p, 'play': True,
+                           'label': os.path.splitext(os.path.basename(p))[0]})
+
+    def add_prep(self, item):
+        self.prep_queue.append(item)
+        self.start_next_prep()
+        self.update_status()
+
+    def start_next_prep(self):
+        if self.worker or not self.prep_queue:
+            return
+        item = self.prep_queue.popleft()
+        self.worker_item = item
+        self.prep_progress = core.Progress(f"Preparing: {item['label']}")
+        self.worker = WORK.submit(core.prepare_replay, item['kind'], item['value'], self.prep_progress)
+
+    def complete_prep(self):
+        f, item = self.worker, self.worker_item
+        self.worker = self.worker_item = None
+        exc = f.exception()
+        if exc is None:
+            if item['play']:
+                self.play_queue.append(f.result())
+            self.load_list()
+        else:
+            self.error(f"Could not prepare replay:\n{item['label']}\n\n{exc}")
+
+    def start_next_play(self):
+        if self.running and self.running.poll() is None:
+            return
+        self.running = None
+        if not self.play_queue:
+            return
+        replay = self.play_queue.popleft()
+        if not core.find_engine(core.replay_engine_version(replay)):
+            self.error(f'The engine for {os.path.basename(replay)} is missing.')
+            return
+        try:
+            # Its own background process: backs up the settings, plays, restores the settings
+            # (also works if this window is closed in the meantime).
+            kw = {'creationflags': core.NO_WINDOW} if core.IS_WIN else {'start_new_session': True}
+            try:
+                os.remove(self.started_file())
+            except OSError:
+                pass
+            self.running = subprocess.Popen(self_command() + ['--play', replay], **kw)
+            self.running_name = os.path.splitext(os.path.basename(replay))[0]
+            self.starting = time.monotonic()
+        except OSError as ex:
+            self.error(f'Failed to start:\n{ex}')
+
+    def tick_queue(self):
+        if QApplication.activeModalWidget():
+            return
+        if self.worker and self.worker.done():
+            self.complete_prep()
+            self.start_next_prep()
+        if self.running and self.running.poll() is not None:
+            self.running = None
+        # "Starting game" ends when the seek widget reports in (or after 3 minutes, or when the game closed)
+        if self.starting and (not self.running or os.path.isfile(self.started_file())
+                              or time.monotonic() - self.starting > 180):
+            self.starting = None
+        self.start_next_play()
+        self.update_status()
+
+    @staticmethod
+    def started_file():
+        return os.path.join(Paths.data, 'LuaUI', 'Config', 'bar_replay_seek_started.txt')
+
+    def play_selected_local(self):
+        self.add_local_replays([it.data(0, ROLE).path for it in self.list.selectedItems()])
+
+    def add_selected_online(self, play):
+        sel = self.results.selectedItems()
+        if not sel:
+            self.status.setText('Please select a replay first.')
+            return
+        for it in sel:
+            t = it.data(0, ROLE)
+            self.add_prep({'kind': 'online', 'value': t.id, 'play': play, 'label': t.label})
+
+    def open_folder(self):
+        os.makedirs(Paths.demos, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(Paths.demos))
+
+    # ---------------------------------------------------------------- downloads for the previews
+    def start_download(self, kind, key, url):
+        if any(p['kind'] == kind and p['key'] == key for p in self.pending):
+            return
+        self.pending.append({'kind': kind, 'key': key, 'url': url, 'future': POOL.submit(core.http_get, url)})
+
+    def request_map_image(self, d):
+        name = (d.get('Map') or {}).get('fileName')
+        if not name or name in self.map_images:
+            return
+        f = os.path.join(core.MAP_CACHE_DIR, name + '.jpg')
+        if os.path.isfile(f):
+            pm = QPixmap(f)
+            if not pm.isNull():
+                self.map_images[name] = pm
+                return
+        self.start_download('map', name, f'{API}/maps/{core.q(name)}/texture-mq.jpg')
+
+    def tick_downloads(self):
+        if self.search_future and self.search_future.done():
+            self.finish_search()
+        if self.users_future and self.users_future.done():
+            try:
+                self.set_users(self.users_future.result())
+            except Exception:
+                pass
+            self.users_future = None
+        if not self.pending:
+            return
+        changed = False
+        for p in list(self.pending):
+            f = p['future']
+            if not f.done():
+                continue
+            self.pending.remove(p)
+            changed = True
+            exc = f.exception()
+            if p['kind'] == 'detail':
+                d = False
+                if exc is None:
+                    try:
+                        raw = f.result()
+                        d = json.loads(raw.decode('utf-8'))
+                        m = re.search(r'/replays/([0-9a-f]{32})$', p['url'])
+                        if d and m:
+                            os.makedirs(core.DETAIL_CACHE_DIR, exist_ok=True)
+                            with open(os.path.join(core.DETAIL_CACHE_DIR, m.group(1) + '.json'), 'wb') as fh:
+                                fh.write(raw)
+                    except (ValueError, OSError):
+                        d = False
+                key = p['key']
+                if not d and key.startswith('local:') and getattr(exc, 'code', None) == 429:
+                    # Server busy: try this local replay again later.
+                    path = key[6:]
+                    self.detail_tries[path] = self.detail_tries.get(path, 0) + 1
+                    if self.detail_tries[path] < 8:
+                        self.local_queue.append(path)
+                        continue
+                if not d and key.startswith('online:'):
+                    # Online games always have details: the server was just busy. Try again a bit later.
+                    gid = key[7:]
+                    self.detail_tries[gid] = self.detail_tries.get(gid, 0) + 1
+                    if self.detail_tries[gid] < 8:
+                        self.detail_queue.append(gid)
+                        continue
+                self.detail_cache[key] = d
+                if d:
+                    self.request_map_image(d)
+                if d and key.startswith('online:'):
+                    self.update_result_item(key[7:])
+                if key.startswith('local:'):
+                    self.update_local_item(key[6:])
+            else:
+                img = False
+                if exc is None:
+                    pm = QPixmap()
+                    data = f.result()
+                    if pm.loadFromData(data):
+                        img = pm
+                        try:
+                            os.makedirs(core.MAP_CACHE_DIR, exist_ok=True)
+                            with open(os.path.join(core.MAP_CACHE_DIR, p['key'] + '.jpg'), 'wb') as fh:
+                                fh.write(data)
+                        except OSError:
+                            pass
+                self.map_images[p['key']] = img
+        if changed:
+            self.preview_local.update()
+            self.preview_online.update()
+
+    def tick_details(self):
+        self.update_detail_queue()
+        self.update_local_queue()
+
+    def detail_downloads(self):
+        return sum(1 for p in self.pending if p['kind'] == 'detail')
+
+    @staticmethod
+    def disk_detail(gid):
+        f = os.path.join(core.DETAIL_CACHE_DIR, gid + '.json')
+        if os.path.isfile(f):
+            try:
+                with open(f, encoding='utf-8') as fh:
+                    return json.load(fh)
+            except (ValueError, OSError):
+                pass
+        return None
+
+    # ---------------------------------------------------------------- My Replays
+    def is_me(self, name):
+        return bool(name) and name.lower() in self.my_names
+
+    def add_my_aliases(self, d):
+        """Old names of yours (after a rename) are linked through the account ID."""
+        players = [p for t in d.get('AllyTeams') or [] for p in core.players_of(t) if p.get('userId') and p.get('name')]
+        for p in players:
+            if self.is_me(p['name']):
+                self.my_ids.add(p['userId'])
+        for p in players:
+            if p['userId'] in self.my_ids:
+                self.my_names.add(p['name'].lower())
+
+    def load_list(self):
+        selected = {it.data(0, ROLE).path for it in self.list.selectedItems()}
+        self.list.clear()
+        self.local_queue.clear()
+        try:
+            files = [os.path.join(Paths.demos, f) for f in os.listdir(Paths.demos) if f.lower().endswith('.sdfz')]
+        except OSError:
+            files = []
+        files.sort(key=lambda f: os.path.basename(f), reverse=True)
+        for path in files[:150]:
+            date, mapname, ver = core.replay_file_info(path)
+            it = QTreeWidgetItem([date, '', mapname, '', ''])
+            it.setData(0, ROLE, types.SimpleNamespace(path=path, date=date, teams=None, won=[], preset=None))
+            for c in range(5):
+                it.setToolTip(c, f'Engine {ver}')
+            self.list.addTopLevelItem(it)
+            if path in selected:
+                it.setSelected(True)
+            key = 'local:' + path
+            d = self.detail_cache.get(key)
+            if d:
+                self.set_local_item(it, d)
+            elif d is None:
+                self.local_queue.append(path)
+        self.list.sort_by_date()
+        self.apply_filter(self.list)
+
+    def set_local_item(self, it, d):
+        it.setText(1, core.mode_label(d))
+        if d.get('durationMs'):
+            it.setText(4, core.fmt_duration(d['durationMs'] / 1000))
+        tip = core.format_teams(d).replace('  vs  ', '\n  vs\n')
+        for c in range(5):
+            it.setToolTip(c, tip)
+        t = it.data(0, ROLE)
+        t.teams = core.team_data(d)
+        t.preset = d.get('preset')
+        t.won = core.won_list(d)
+        if self.my_names:
+            self.add_my_aliases(d)
+
+    def update_local_item(self, path):
+        d = self.detail_cache.get('local:' + path)
+        for it in self.list.items():
+            if it.data(0, ROLE).path != path:
+                continue
+            if d:
+                self.set_local_item(it, d)
+            elif d is False:
+                it.setText(1, 'not online')     # offline/bot game, or not uploaded yet
+                sec = core.replay_length_seconds(path)
+                if sec > 0:
+                    it.setText(4, core.fmt_duration(sec))
+        self.list.viewport().update()
+
+    def update_local_queue(self):
+        # Details saved on disk are filled in right away; at most one download is started per call.
+        t0 = time.monotonic()
+        while self.local_queue and time.monotonic() - t0 < 0.15:
+            if self.detail_downloads() >= 2:
+                return
+            path = self.local_queue.popleft()
+            key = 'local:' + path
+            if self.detail_cache.get(key) is not None:
+                self.update_local_item(path)
+                continue
+            gid = core.replay_game_id(path)
+            if not gid:
+                self.detail_cache[key] = False
+                self.update_local_item(path)
+                continue
+            d = self.disk_detail(gid)
+            if d:
+                self.detail_cache[key] = d
+                self.update_local_item(path)
+                continue
+            self.start_download('detail', key, f'{API}/replays/{gid}')
+            return
+
+    def local_selection(self):
+        it = self.list.currentItem()
+        if not it or not it.isSelected():
+            sel = self.list.selectedItems()
+            if not sel:
+                return
+            it = sel[0]
+        path = it.data(0, ROLE).path
+        key = 'local:' + path
+        url = None
+        if key not in self.detail_cache:
+            gid = core.replay_game_id(path)
+            url = f'{API}/replays/{gid}' if gid else None
+        self.preview_local.set_key(key, url)
+
+    # ---------------------------------------------------------------- Search Online
+    def init_online(self):
+        if self.online_ready:
+            return
+        self.online_ready = True
+
+        def fresh(f, days):
+            return os.path.isfile(f) and time.time() - os.path.getmtime(f) < days * 86400
+        if not fresh(core.MAPS_CACHE, 3):
+            try:
+                m = core.http_json(f'{API}/maps?limit=2000')
+                names = sorted({x['scriptName'] for x in m.get('data', []) if x.get('scriptName')})
+                with open(core.MAPS_CACHE, 'w', encoding='utf-8') as fh:
+                    fh.write('\n'.join(names) + '\n')
+            except Exception:
+                pass
+        if os.path.isfile(core.MAPS_CACHE):
+            with open(core.MAPS_CACHE, encoding='utf-8-sig') as fh:
+                self.map_names = [l.strip() for l in fh if l.strip()]
+            bases = sorted({core.map_base_name(n) for n in self.map_names})
+            self.cmb_map.clear()
+            self.cmb_map.addItem('(all maps)')
+            self.cmb_map.addItems(bases)
+            comp = QCompleter(bases, self.cmb_map)
+            comp.setCaseSensitivity(Qt.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchContains)
+            self.cmb_map.setCompleter(comp)
+        if not self.icons:
+            self.icons = {k: QPixmap(v) for k, v in core.extract_faction_icons().items()}
+        # Players (large list): cached, refreshed in the background once a week
+        if os.path.isfile(core.USERS_CACHE):
+            with open(core.USERS_CACHE, encoding='utf-8-sig') as fh:
+                self.set_users(fh.read().splitlines())
+        if not fresh(core.USERS_CACHE, 7):
+            self.users_future = POOL.submit(fetch_users)
+
+    def set_users(self, names):
+        names = sorted({n for n in names if n}, key=str.lower)
+        self.users = names
+        self.users_lower = [n.lower() for n in names]
+
+    def resolve_name(self, name):
+        """Player names are case-sensitive: look up the correct spelling in the player list."""
+        name = name.strip()
+        if not name or not self.users:
+            return name
+        i = bisect.bisect_left(self.users_lower, name.lower())
+        if i < len(self.users) and self.users_lower[i] == name.lower():
+            return self.users[i]
+        return name
+
+    def is_searched(self, name):
+        return bool(name) and name.lower() in self.name_owner
+
+    def searched_index(self, name):
+        return self.name_owner.get(name.lower(), -1) if name else -1
+
+    def add_searched_aliases(self, src):
+        """Old names of searched players (after a rename) are linked through the account ID."""
+        players = [p for t in src.get('AllyTeams') or [] for p in core.players_of(t) if p.get('userId')]
+        new_id = False
+        for p in players:
+            k = self.searched_index(p.get('name'))
+            if k >= 0 and p['userId'] not in self.id_owner:
+                self.id_owner[p['userId']] = k
+                new_id = True
+        if not self.id_owner:
+            return
+        games = [src]
+        if new_id:      # a newly learned ID can also concern games loaded before
+            games += [v for k, v in self.detail_cache.items() if k.startswith('online:') and v]
+        added = False
+        for g in games:
+            for t in g.get('AllyTeams') or []:
+                for p in core.players_of(t):
+                    uid, nm = p.get('userId'), p.get('name')
+                    if uid and nm and uid in self.id_owner and nm.lower() not in self.name_owner:
+                        self.name_owner[nm.lower()] = self.id_owner[uid]
+                        added = True
+        if added:
+            self.results.viewport().update()
+            self.preview_online.update()
+
+    def set_result_columns(self, player_mode):
+        key = f'{player_mode}/{self.searched_count}'
+        if self.results.cols and self.column_layout == key:
+            return
+        self.column_layout = key
+        self.player_mode = player_mode
+        if player_mode:
+            n = self.searched_count
+            rw = 112 + (30 + 70 * (min(4, n) - 1) if n > 1 else 0)
+            # Team mates and opponents are listed under the map, so the list only shows the result.
+            self.results.set_columns([('Date', 126, 'date'), ('Mode', 115, 'mode'), ('Map', 140, 'map'),
+                                      ('Result', rw, 'result'), ('Duration', 64, 'dur')], 'map')
+        else:
+            self.results.set_columns([('Date', 130, 'date'), ('Mode', 90, 'mode'), ('Map', 160, 'map'),
+                                      ('Players (OS)', 520, 'players'), ('Duration', 70, 'dur')], 'players')
+
+    def build_query(self):
+        q = []
+        for p in self.txt_player.text().split(','):
+            n = self.resolve_name(p)
+            if n:
+                q.append('players=' + core.q(n))
+        map_text = self.cmb_map.currentText().strip()
+        if map_text and map_text != '(all maps)':
+            matching = [m for m in self.map_names if m == map_text or core.map_base_name(m) == map_text]
+            if not matching:
+                matching = [m for m in self.map_names if map_text.lower() in m.lower()][:30]
+            if not matching:
+                matching = [map_text]
+            q += ['maps=' + core.q(m) for m in matching]
+        preset = MODES.get(self.cmb_mode.currentText(), '')
+        if preset:
+            q.append('preset=' + preset.split('-')[0])
+        if self.chk_nobots.isChecked():
+            q.append('hasBots=false')
+        if self.chk_ended.isChecked():
+            q.append('endedNormally=true')
+        return '&'.join(q)
+
+    def search(self, more):
+        if self.search_future:
+            return
+        self.hide_suggestions()
+        if more:
+            self.page += 1
+        else:
+            self.page = 1
+            self.last_query = self.build_query()
+            self.name_owner.clear()
+            self.id_owner.clear()
+            self.searched_count = 0
+            for n in self.txt_player.text().split(','):
+                n = self.resolve_name(n)
+                if n and n.lower() not in self.name_owner:
+                    self.name_owner[n.lower()] = self.searched_count
+                    self.searched_count += 1
+            self.set_result_columns(self.searched_count > 0)
+            self.detail_queue.clear()
+        self.size_filter = MODES.get(self.cmb_mode.currentText(), '')
+        self.search_more = more
+        cached = {k[7:]: v for k, v in self.detail_cache.items() if k.startswith('online:') and v}
+        self.search_future = SEARCH.submit(run_search, self.page, self.last_query, self.size_filter, cached)
+        self.btn_search.setEnabled(False)
+        self.update_status()
+
+    def finish_search(self):
+        f = self.search_future
+        self.search_future = None
+        self.btn_search.setEnabled(True)
+        try:
+            data, full_page, page, details = f.result()
+        except Exception as ex:
+            self.update_status()
+            self.error(f'Search failed:\n{ex}')
+            return
+        self.page = page
+        if not self.search_more:
+            self.results.clear()
+        ncols = len(self.results.cols)
+        for d in data:
+            full = details.get(d['id'])
+            start = core.fmt_start(d.get('startTime'))
+            dur = core.fmt_duration(d['durationMs'] / 1000) if d.get('durationMs') else ''
+            mp = (d.get('Map') or {}).get('scriptName') or ''
+            it = QTreeWidgetItem([start, '', mp] + [''] * (ncols - 4) + [dur])
+            it.setData(0, ROLE, types.SimpleNamespace(id=d['id'], label=f'{mp}, {start}', teams=None, won=[],
+                                                      preset=d.get('preset')))
+            self.set_result_item(it, full or d, bool(full))
+            if full:
+                self.detail_cache['online:' + d['id']] = full
+            else:
+                self.detail_queue.append(d['id'])      # loaded later in the background
+            self.results.addTopLevelItem(it)
+        self.results.sort_by_date()
+        self.btn_more.setEnabled(full_page)
+        self.results_caption.setText(f'{self.results.topLevelItemCount()} results (double-click: download and play)')
+        self.apply_filter(self.results)
+        self.update_status()
+
+    def set_result_item(self, it, src, is_full):
+        if is_full and self.name_owner:
+            self.add_searched_aliases(src)
+        teams = core.format_teams(src)
+        it.setText(1, core.mode_label(src) if is_full else '')
+        c = self.results.col('players')
+        if c >= 0:
+            it.setText(c, teams)
+        tip = teams.replace('  vs  ', '\n  vs\n')
+        for i in range(len(self.results.cols)):
+            it.setToolTip(i, tip)
+        t = it.data(0, ROLE)
+        t.teams = core.team_data(src)
+        if src.get('preset'):
+            t.preset = src['preset']
+        t.won = core.won_list(src)
+
+    def update_detail_queue(self):
+        # Details the server refused (it limits many requests in a short time) are loaded one by one later.
+        if not self.detail_queue or self.detail_downloads() >= 2:
+            return
+        gid = self.detail_queue.popleft()
+        if self.detail_cache.get('online:' + gid):
+            self.update_result_item(gid)
+            return
+        d = self.disk_detail(gid)
+        if d:
+            self.detail_cache['online:' + gid] = d
+            self.update_result_item(gid)
+            return
+        self.start_download('detail', 'online:' + gid, f'{API}/replays/{gid}')
+
+    def update_result_item(self, gid):
+        full = self.detail_cache.get('online:' + gid)
+        if not full:
+            return
+        for it in self.results.items():
+            if it.data(0, ROLE).id == gid:
+                self.set_result_item(it, full, True)
+        self.results.viewport().update()
+
+    def online_selection(self):
+        it = self.results.currentItem()
+        if not it or not it.isSelected():
+            sel = self.results.selectedItems()
+            if not sel:
+                return
+            it = sel[0]
+        gid = it.data(0, ROLE).id
+        self.preview_online.set_key('online:' + gid, f'{API}/replays/{gid}')
+
+    # ---------------------------------------------------------------- player menu
+    def player_menu(self, widget, name, uid, pos):
+        m = QMenu(widget)
+        h = m.addAction(name)
+        h.setEnabled(False)
+        m.addSeparator()
+        a = m.addAction('Open player profile (server4.beyondallreason.info)')
+        a.setEnabled(bool(uid))
+        a.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(core.PROFILE_URL + str(uid))))
+        m.addAction(f'Find replays of {name}').triggered.connect(lambda: self.find_player(name, False))
+        cur = self.txt_player.text().strip()
+        if cur and name.lower() not in [s.strip().lower() for s in cur.split(',')]:
+            m.addAction(f'Find replays of {name} together with {cur}').triggered.connect(
+                lambda: self.find_player(name, True))
+        m.addSeparator()
+        m.addAction('Copy name').triggered.connect(lambda: QGuiApplication.clipboard().setText(name))
+        m.exec(widget.mapToGlobal(pos))
+
+    def find_player(self, name, add):
+        cur = self.txt_player.text().strip().rstrip(',')
+        already = name.lower() in [s.strip().lower() for s in cur.split(',')]
+        if add and cur and not already:
+            self.txt_player.setText(f'{cur}, {name}')
+        elif not (add and cur):
+            self.txt_player.setText(name)
+        self.hide_suggestions()
+        self.show_page('online')
+        self.search(False)
+
+    # ---------------------------------------------------------------- name suggestions
+    def name_segment(self):
+        t = self.txt_player.text()
+        i = t.rfind(',')
+        return t[:i + 1], t[i + 1:].strip()
+
+    def hide_suggestions(self):
+        self.sugg.hide()
+
+    def update_suggestions(self):
+        seg = self.name_segment()[1]
+        if not self.users or not seg or not self.txt_player.hasFocus():
+            self.hide_suggestions()
+            return
+        low = seg.lower()
+        i = bisect.bisect_left(self.users_lower, low)
+        hits = []
+        while i < len(self.users) and len(hits) < 12 and self.users_lower[i].startswith(low):
+            hits.append(self.users[i])
+            i += 1
+        if not hits or (len(hits) == 1 and hits[0] == seg):
+            self.hide_suggestions()
+            return
+        self.sugg.clear()
+        self.sugg.addItems(hits)
+        pos = self.txt_player.mapTo(self.centralWidget(), QPoint(0, self.txt_player.height()))
+        rh = self.sugg.sizeHintForRow(0)
+        self.sugg.setGeometry(pos.x(), pos.y(), self.txt_player.width(), len(hits) * rh + 4)
+        self.sugg.show()
+        self.sugg.raise_()
+
+    def select_suggestion(self, name=None):
+        if not self.sugg.isVisible():
+            return
+        if name is None:
+            cur = self.sugg.currentItem()
+            name = cur.text() if cur and cur.isSelected() else self.sugg.item(0).text()
+        before = self.name_segment()[0]
+        self.txt_player.setText(f'{before.rstrip()} {name}' if before else name)
+        self.txt_player.setCursorPosition(len(self.txt_player.text()))
+        self.hide_suggestions()
+        self.txt_player.setFocus()
+
+    def eventFilter(self, obj, e):
+        if obj is self.txt_player:
+            if e.type() == QEvent.KeyPress and self.sugg.isVisible():
+                k = e.key()
+                n = self.sugg.count()
+                r = self.sugg.currentRow() if self.sugg.currentItem() and self.sugg.currentItem().isSelected() else -1
+                if k == Qt.Key_Down:
+                    self.sugg.setCurrentRow(min(n - 1, r + 1))
+                    return True
+                if k == Qt.Key_Up:
+                    if r <= 0:
+                        self.sugg.clearSelection()
+                        self.sugg.setCurrentRow(-1)
+                    else:
+                        self.sugg.setCurrentRow(r - 1)
+                    return True
+                if k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab):
+                    self.select_suggestion()
+                    return True
+                if k == Qt.Key_Escape:
+                    self.hide_suggestions()
+                    return True
+            elif e.type() == QEvent.FocusOut:
+                if not self.sugg.geometry().contains(self.centralWidget().mapFromGlobal(self.cursor().pos())):
+                    self.hide_suggestions()
+        return super().eventFilter(obj, e)
+
+
+# ---------------------------------------------------------------- background jobs
+def fetch_users():
+    raw = core.http_get(f'{API}/cached-users', timeout=120).decode('utf-8')
+    names = [json.loads('"' + m + '"') for m in re.findall(r'"username":"((?:[^"\\]|\\.)*)"', raw)]
+    with open(core.USERS_CACHE, 'w', encoding='utf-8') as fh:
+        fh.write('\n'.join(names) + '\n')
+    return names
+
+
+def run_search(page, query, size_filter, cached):
+    """Search pages (small/large team games: filtered by team size, so more pages are fetched), then the
+    full details (OS ratings, mode) of the results in parallel."""
+    data, full_page, fetched = [], False, 0
+    while True:
+        url = f'{API}/replays?page={page}&limit=50' + (f'&{query}' if query else '')
+        r = core.http_json(url)
+        fetched += 1
+        rows = r.get('data') or []
+        full_page = len(rows) >= 50
+        if size_filter == 'team-small':
+            rows = [x for x in rows if core.team_size(x) <= 5]
+        elif size_filter == 'team-large':
+            rows = [x for x in rows if core.team_size(x) >= 6]
+        data += rows
+        if not full_page or len(data) >= 30 or fetched >= 5:
+            break
+        page += 1
+    details = {}
+    missing = []
+    for d in data:
+        gid = d['id']
+        if gid in cached:
+            details[gid] = cached[gid]
+            continue
+        disk = MainWindow.disk_detail(gid)
+        if disk:
+            details[gid] = disk
+        else:
+            missing.append(gid)
+
+    def one(gid):
+        raw = core.http_get(f'{API}/replays/{gid}')
+        d = json.loads(raw.decode('utf-8'))
+        try:
+            os.makedirs(core.DETAIL_CACHE_DIR, exist_ok=True)
+            with open(os.path.join(core.DETAIL_CACHE_DIR, gid + '.json'), 'wb') as fh:
+                fh.write(raw)
+        except OSError:
+            pass
+        return d
+    if missing:
+        with ThreadPoolExecutor(16) as ex:
+            futs = {gid: ex.submit(one, gid) for gid in missing}
+            for gid, fu in futs.items():
+                try:
+                    details[gid] = fu.result(timeout=30)
+                except Exception:
+                    pass    # loaded later one by one (the server limits many requests in a short time)
+    return data, full_page, page, details
+
+
+def run(files):
+    app = QApplication.instance()
+    win = MainWindow(files)
+    geo = QGuiApplication.primaryScreen().availableGeometry()
+    win.resize(min(1480, geo.width() - 40), min(780, geo.height() - 40))
+    win.setMinimumSize(680, 480)
+    win.show()
+    return app.exec()
+
+
+def setup_app():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName(core.APP_NAME)
+    app.setStyle('Fusion')
+    pal = QPalette()
+    for role, c in ((QPalette.Window, BG), (QPalette.WindowText, FG), (QPalette.Base, INPUT),
+                    (QPalette.AlternateBase, PANEL), (QPalette.Text, FG), (QPalette.Button, PANEL),
+                    (QPalette.ButtonText, FG), (QPalette.Highlight, SEL), (QPalette.HighlightedText, FG),
+                    (QPalette.ToolTipBase, PANEL), (QPalette.ToolTipText, FG)):
+        pal.setColor(role, c)
+    app.setPalette(pal)
+    if core.IS_WIN:
+        app.setFont(QFont('Segoe UI', 10))
+    # Small chevron for the dropdowns (the style sheet needs it as an image file)
+    arrow = os.path.join(core.APP_DIR, 'arrow.png')
+    pm = QPixmap(20, 20)
+    pm.fill(Qt.transparent)
+    ap = QPainter(pm)
+    ap.setRenderHint(QPainter.Antialiasing)
+    ap.setPen(QPen(MUTED, 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    ap.drawPolyline([QPoint(5, 8), QPoint(10, 13), QPoint(15, 8)])
+    ap.end()
+    pm.save(arrow)
+    app.setStyleSheet(STYLE + 'QComboBox::down-arrow { image: url("%s"); width: 12px; height: 12px; }'
+                      % arrow.replace('\\', '/'))
+    return app
