@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -42,6 +43,7 @@ MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
 MAPS_CACHE = os.path.join(APP_DIR, 'maps.txt')
+MAP_POS_CACHE = os.path.join(APP_DIR, 'map_positions.json')
 SEEK_LAYOUT = os.path.join(APP_DIR, 'seek_layout.txt')
 MYNAME_FILE = os.path.join(APP_DIR, 'myname.txt')
 LOG_FILE = os.path.join(APP_DIR, 'error.log')
@@ -432,9 +434,126 @@ def fmt_start(iso):
         return str(iso or '')
 
 
+# ---------------------------------------------------------------- numbered start positions
+def _mirror_points(p, W, H):
+    """Where position p lands under the usual map symmetries (point, left/right, top/bottom, diagonals)."""
+    pts = [(W - p['x'], H - p['z']), (W - p['x'], p['z']), (p['x'], H - p['z'])]
+    if abs(W - H) < 1:
+        pts += [(p['z'], p['x']), (W - p['z'], H - p['x'])]
+    return pts
+
+
+def _is_mirror(a, b, W, H, tol):
+    return any(abs(x - b['x']) < tol and abs(z - b['z']) < tol for x, z in _mirror_points(a, W, H))
+
+
+def position_numbers(positions, W, H):
+    """Numbers for a map's start positions (W, H in game units = map size * 512).
+    Opposite spots of a two-sided map get the same number, like the numbers painted on many maps:
+    positions listed as mirrored pairs (1/2, 3/4, ...) or as two mirrored halves.
+    Other maps (FFA, uneven) are simply numbered 1, 2, 3, ..."""
+    n = len(positions)
+    plain = list(range(1, n + 1))
+    if n < 2 or n % 2 or not (W > 0 and H > 0):
+        return plain
+    tol = max(W, H) * 0.06
+    if all(_is_mirror(positions[i], positions[i + 1], W, H, tol) for i in range(0, n, 2)):
+        return [i // 2 + 1 for i in range(n)]
+    h = n // 2
+    if all(_is_mirror(positions[i], positions[i + h], W, H, tol) for i in range(h)):
+        return [i % h + 1 for i in range(n)]
+    return plain
+
+
+def assign_positions(players, positions, max_dist=450):
+    """players: {key: (x, z)}. Gives each player the start position they stand on (closest first,
+    one player per position). Players who started freely away from every position get none.
+    Returns {key: index into positions}."""
+    pairs = sorted(((px - s['x']) ** 2 + (pz - s['z']) ** 2, k, i)
+                   for k, (px, pz) in players.items() for i, s in enumerate(positions))
+    out, used = {}, set()
+    for d2, k, i in pairs:
+        if d2 > max_dist ** 2:
+            break
+        if k not in out and i not in used:
+            out[k] = i
+            used.add(i)
+    return out
+
+
 def map_base_name(name):
     """Map name without version number, so all versions of a map are found."""
     return re.sub(r'\s+v?\d+(\.\d+)*[a-z]?$', '', name).strip()
+
+
+def player_key(pl):
+    """How a player (or AI) is named on the map and in the team lists."""
+    return str(pl['name']) if pl.get('name') else f"[{pl.get('shortName')}]"
+
+
+def file_fresh(path, days):
+    return os.path.isfile(path) and time.time() - os.path.getmtime(path) < days * 86400
+
+
+def fetch_maps():
+    """All maps from the BAR server: names -> MAPS_CACHE, start positions -> MAP_POS_CACHE."""
+    rows = http_json(f'{API}/maps?limit=2000').get('data') or []
+    os.makedirs(APP_DIR, exist_ok=True)
+    names = sorted({x['scriptName'] for x in rows if x.get('scriptName')})
+    with open(MAPS_CACHE, 'w', encoding='utf-8') as fh:
+        fh.write('\n'.join(names) + '\n')
+    pos = {}
+    for x in rows:
+        if not x.get('fileName'):
+            continue
+        ps = [{'x': p['x'], 'z': p['z']} for p in (x.get('startPositions') or [])
+              if isinstance(p, dict) and isinstance(p.get('x'), (int, float)) and isinstance(p.get('z'), (int, float))]
+        pos[x['fileName']] = {'name': x.get('scriptName') or '', 'w': (x.get('width') or 0) * 512,
+                              'h': (x.get('height') or 0) * 512, 'pos': ps}
+    tmp = MAP_POS_CACHE + '.part'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(pos, fh)
+    os.replace(tmp, MAP_POS_CACHE)
+    return pos
+
+
+def load_map_positions():
+    try:
+        with open(MAP_POS_CACHE, encoding='utf-8') as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def map_spots(map_pos, mp):
+    """(positions, numbers) of a replay's map (mp = the replay's 'Map'), or ([], []).
+    A map version the server doesn't list uses another version of the same map."""
+    e = map_pos.get(mp.get('fileName') or '')
+    if not e or not e['pos']:
+        base = map_base_name(mp.get('scriptName') or '')
+        e = next((v for v in map_pos.values() if v['pos'] and base and map_base_name(v['name']) == base), None)
+    if not e or not e['pos']:
+        return [], []
+    pos, W, H = e['pos'], e['w'], e['h']
+    if W > 0 and H > 0:     # some maps list a broken position outside the map
+        pos = [p for p in pos if 0 <= p['x'] <= W and 0 <= p['z'] <= H]
+    if len(pos) < 4:        # duel maps: two spots, numbers say nothing there
+        return [], []
+    return pos, position_numbers(pos, W, H)
+
+
+def replay_spots(detail, map_pos):
+    """Who started on which numbered position: {player_key: index into positions}, positions, numbers."""
+    pos, nums = map_spots(map_pos, detail.get('Map') or {})
+    if not pos:
+        return {}, pos, nums
+    players = {}
+    for t in detail.get('AllyTeams') or []:
+        for pl in players_of(t) + ais_of(t):
+            sp = pl.get('startPos')
+            if sp and sp.get('x') is not None and sp.get('z') is not None:
+                players[player_key(pl)] = (sp['x'], sp['z'])
+    return assign_positions(players, pos), pos, nums
 
 
 def is_ai_name(name, user_id):

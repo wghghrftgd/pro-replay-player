@@ -554,6 +554,7 @@ class MapPreview(QWidget):
         self.hover = None
         self.dots = []
         self.rows = []
+        self.spot_no = {}       # player -> number of the start position they stood on
         self.combo_key = None
         self.sel_team = 0
         self.filling = False
@@ -739,6 +740,40 @@ class MapPreview(QWidget):
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(r)
 
+        # Numbered start positions of the map. A player standing on one fills it with their colour.
+        got, spots, nums = app.spots(self.key, d)
+        self.spot_no = {k: nums[i] for k, i in got.items()}
+        if spots and mp.get('width') and mp.get('height'):
+            eW, eH = mp['width'] * 512.0, mp['height'] * 512.0
+            colour = {}
+            for t in all_teams:
+                for pl in core.players_of(t) + core.ais_of(t):
+                    k = core.player_key(pl)
+                    if k in got:
+                        rgb = pl.get('rgbColor')
+                        colour[got[k]] = QColor(rgb['r'], rgb['g'], rgb['b']) if rgb else FG
+            nf = QFont(app.preview_font)
+            nf.setBold(True)
+            nf.setPointSizeF(nf.pointSizeF() * 0.85)
+            p.setFont(nf)
+            for i, sp in enumerate(spots):
+                r = QRectF(fx + sp['x'] / eW * fw - 9, fy + sp['z'] / eH * fh - 9, 18, 18)
+                c = colour.get(i)
+                if c is not None:
+                    p.setPen(QPen(QColor(0, 0, 0), 1.5))
+                    p.setBrush(c)
+                else:
+                    p.setPen(QPen(QColor(220, 220, 220, 150), 1))
+                    p.setBrush(QColor(20, 22, 26, 170))
+                p.drawEllipse(r)
+                if c is not None:
+                    p.setPen(QColor(0, 0, 0))
+                    p.drawText(r.translated(1, 1), Qt.AlignCenter, str(nums[i]))
+                    p.setPen(QColor(255, 255, 255))
+                else:
+                    p.setPen(QColor(200, 200, 200))
+                p.drawText(r, Qt.AlignCenter, str(nums[i]))
+
         # Players: a dot in their colour at the start position
         pfm = QFontMetrics(app.preview_font)
         dots = []
@@ -750,7 +785,7 @@ class MapPreview(QWidget):
                     sp = pl.get('startPos')
                     if not sp:
                         continue
-                    name = str(pl['name']) if pl.get('name') else f"[{pl.get('shortName')}]"
+                    name = core.player_key(pl)
                     ic = app.icons.get((pl.get('faction') or '').lower())
                     rgb = pl.get('rgbColor')
                     os_ = core.format_skill(pl)
@@ -762,14 +797,16 @@ class MapPreview(QWidget):
         self.dots = dots
         p.setPen(QPen(QColor(0, 0, 0), 1.5))
         for q in dots:
+            if q['name'] in self.spot_no:
+                continue        # shown by its numbered circle
             p.setBrush(q['color'])
             p.drawEllipse(QRectF(q['x'] - 5, q['y'] - 5, 10, 10))
 
         # Names: strongest (and searched) players first. Each name goes right, left, above or below its dot;
         # if every spot would overlap another name or dot it is left out (hover the dot or row to see it).
-        taken = [QRectF(q['x'] - 6, q['y'] - 6, 12, 12) for q in dots]
+        taken = [QRectF(q['x'] - 10, q['y'] - 10, 20, 20) for q in dots]
         for q in sorted(dots, key=lambda q: -q['rank']):
-            for cx, cy in ((q['x'] + 9, q['y'] - 8), (q['x'] - 9 - q['w'], q['y'] - 8),
+            for cx, cy in ((q['x'] + 12, q['y'] - 8), (q['x'] - 12 - q['w'], q['y'] - 8),
                            (q['x'] - q['w'] / 2, q['y'] - 25), (q['x'] - q['w'] / 2, q['y'] + 8)):
                 r = QRectF(cx, cy, q['w'], 16)
                 if r.left() < fx - 2 or r.right() > fx + fw + 2 or r.top() < fy - 2 or r.bottom() > fy + fh + 2:
@@ -786,8 +823,8 @@ class MapPreview(QWidget):
             if q:
                 p.setPen(QPen(QColor(255, 255, 255), 2))
                 p.setBrush(Qt.NoBrush)
-                p.drawEllipse(QRectF(q['x'] - 9, q['y'] - 9, 18, 18))
-                lx = int(q['x'] - 12 - q['w']) if q['x'] + 12 + q['w'] > fx + fw else int(q['x'] + 12)
+                p.drawEllipse(QRectF(q['x'] - 11, q['y'] - 11, 22, 22))
+                lx = int(q['x'] - 14 - q['w']) if q['x'] + 14 + q['w'] > fx + fw else int(q['x'] + 14)
                 self.draw_label(p, q, lx, int(q['y'] - 8), True)
         p.setRenderHint(QPainter.Antialiasing, False)
         tables_top = fy + fh + 14
@@ -884,6 +921,12 @@ class MapPreview(QWidget):
                     p.drawPixmap(QRect(x, y + 2, 15, 15), ic)
                 x += 19
                 osW = 38
+                pn = self.spot_no.get(e['name'])
+                if pn:
+                    osW += 34
+                    p.setFont(app.preview_font)
+                    p.setPen(MUTED)
+                    p.drawText(QRect(bx + bw - osW, y, 30, lineH), Qt.AlignRight | Qt.AlignVCenter, f'#{pn}')
                 hit = self.is_hit(e['name'])     # the searched players online, yourself on "My Replays"
                 f = app.bold_font if hit else app.font()
                 p.setFont(f)
@@ -893,7 +936,7 @@ class MapPreview(QWidget):
                 if e['os']:
                     p.setFont(app.font())
                     p.setPen(MUTED)
-                    p.drawText(QRect(bx + bw - osW, y, osW, lineH), Qt.AlignRight | Qt.AlignVCenter, e['os'])
+                    p.drawText(QRect(bx + bw - 38, y, 38, lineH), Qt.AlignRight | Qt.AlignVCenter, e['os'])
                 y += lineH
 
 
@@ -968,12 +1011,19 @@ class MainWindow(QMainWindow):
         self.users, self.users_lower = [], []
         self.users_future = None
         self.map_names = []
+        self.map_pos = core.load_map_positions()    # map file name -> numbered start positions
+        self.spot_cache = {}
+        self.maps_future = None if core.file_fresh(core.MAP_POS_CACHE, 3) else POOL.submit(core.fetch_maps)
         self.online_ready = False
         self.page = 1
         self.last_query = ''
         self.size_filter = ''
         self.search_future = None
         self.search_more = False
+        self.search_spot = None             # (position number, searched names) while filtering by position
+        self.search_progress = {'done': 0, 'total': 0}
+        self.result_note = ''
+        self.search_checked = 0
         self.prep_queue = deque()
         self.play_queue = deque()
         self.worker = None
@@ -1091,12 +1141,18 @@ class MainWindow(QMainWindow):
         self.cmb_map.setEditable(True)
         self.cmb_map.setInsertPolicy(QComboBox.NoInsert)
         self.cmb_map.addItem('(all maps)')
+        self.cmb_pos = QComboBox()
+        self.cmb_pos.addItem('Any position')
+        self.cmb_pos.setEnabled(False)
+        self.cmb_pos.setToolTip('Only games where a searched player started on this numbered position\n'
+                                '(both sides of the map have the same numbers). Choose a map first.')
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItems(list(MODES))
         self.btn_search = button('Search', 120, accent=True)
         self.btn_search.setStyleSheet('QPushButton { border-radius: 16px; }')
         grid.addWidget(self.txt_player, 36)
         grid.addWidget(self.cmb_map, 30)
+        grid.addWidget(self.cmb_pos, 16)
         grid.addWidget(self.cmb_mode, 20)
         grid.addWidget(self.btn_search)
         ll.addLayout(grid)
@@ -1172,6 +1228,7 @@ class MainWindow(QMainWindow):
         self.txt_player.returnPressed.connect(lambda: self.search(False))
         self.txt_player.installEventFilter(self)
         self.cmb_map.lineEdit().returnPressed.connect(lambda: self.search(False))
+        self.cmb_map.currentTextChanged.connect(lambda _t: self.update_pos_combo())
         self.local_date.changed.connect(lambda: self.apply_filter(self.list))
         self.local_map.textChanged.connect(lambda *_: self.apply_filter(self.list))
         self.online_date.changed.connect(lambda: self.apply_filter(self.results))
@@ -1189,7 +1246,7 @@ class MainWindow(QMainWindow):
             shown += ok
         if lv is self.results and self.results.topLevelItemCount():
             extra = f'{shown} of ' if shown != self.results.topLevelItemCount() else ''
-            self.results_caption.setText(f'{extra}{self.results.topLevelItemCount()} results '
+            self.results_caption.setText(f'{extra}{self.results.topLevelItemCount()} results{self.result_note} '
                                          '(double-click: download and play)')
 
     @staticmethod
@@ -1252,7 +1309,9 @@ class MainWindow(QMainWindow):
         if waiting:
             extra.append(f'{waiting} queued')
         if self.search_future:
-            extra.append('Searching…')
+            pr = self.search_progress
+            extra.append(f"Checking start positions … {pr['done']} / {pr['total']}" if self.search_spot and pr['total']
+                         else 'Searching…')
         if text is None:
             text = extra.pop(0) if extra else 'Ready.'
         self.status.setText(text)
@@ -1405,6 +1464,14 @@ class MainWindow(QMainWindow):
     def tick_downloads(self):
         if self.search_future and self.search_future.done():
             self.finish_search()
+        elif self.search_future and self.search_spot:
+            self.update_status()        # progress of the position check
+        if self.maps_future and self.maps_future.done():
+            try:
+                self.set_map_positions(self.maps_future.result())
+            except Exception:
+                pass
+            self.maps_future = None
         if self.users_future and self.users_future.done():
             try:
                 self.set_users(self.users_future.result())
@@ -1608,12 +1675,9 @@ class MainWindow(QMainWindow):
 
         def fresh(f, days):
             return os.path.isfile(f) and time.time() - os.path.getmtime(f) < days * 86400
-        if not fresh(core.MAPS_CACHE, 3):
+        if not fresh(core.MAPS_CACHE, 3) and not self.maps_future:
             try:
-                m = core.http_json(f'{API}/maps?limit=2000')
-                names = sorted({x['scriptName'] for x in m.get('data', []) if x.get('scriptName')})
-                with open(core.MAPS_CACHE, 'w', encoding='utf-8') as fh:
-                    fh.write('\n'.join(names) + '\n')
+                self.set_map_positions(core.fetch_maps())
             except Exception:
                 pass
         if os.path.isfile(core.MAPS_CACHE):
@@ -1653,6 +1717,43 @@ class MainWindow(QMainWindow):
 
     def is_searched(self, name):
         return bool(name) and name.lower() in self.name_owner
+
+    def set_map_positions(self, pos):
+        self.map_pos = pos
+        self.spot_cache.clear()
+        self.update_pos_combo()
+        self.preview_local.update()
+        self.preview_online.update()
+
+    def update_pos_combo(self):
+        """Position choice for the chosen map: 1 .. highest number of its start positions."""
+        if not hasattr(self, 'cmb_pos'):
+            return
+        text = self.cmb_map.currentText().strip()
+        top = 0
+        if text and text != '(all maps)':
+            for fn, e in self.map_pos.items():
+                if e['name'] == text or core.map_base_name(e['name']) == text:
+                    nums = core.map_spots(self.map_pos, {'fileName': fn, 'scriptName': e['name']})[1]
+                    top = max([top] + nums)
+        cur = self.cmb_pos.currentIndex()
+        if self.cmb_pos.count() == top + 1:
+            self.cmb_pos.setEnabled(top > 0)
+            return
+        self.cmb_pos.blockSignals(True)
+        self.cmb_pos.clear()
+        self.cmb_pos.addItem('Any position')
+        self.cmb_pos.addItems([f'Position {i}' for i in range(1, top + 1)])
+        self.cmb_pos.setCurrentIndex(cur if 0 <= cur <= top else 0)
+        self.cmb_pos.setEnabled(top > 0)
+        self.cmb_pos.blockSignals(False)
+
+    def spots(self, key, d):
+        """Numbered start positions of a replay: (who -> index, positions, numbers)."""
+        s = self.spot_cache.get(key)
+        if s is None:
+            s = self.spot_cache[key] = core.replay_spots(d, self.map_pos)
+        return s
 
     def searched_index(self, name):
         return self.name_owner.get(name.lower(), -1) if name else -1
@@ -1743,8 +1844,17 @@ class MainWindow(QMainWindow):
             self.detail_queue.clear()
         self.size_filter = MODES.get(self.cmb_mode.currentText(), '')
         self.search_more = more
+        if not more:
+            spot = self.cmb_pos.currentIndex() if self.cmb_pos.isEnabled() else 0
+            if spot and not self.name_owner:
+                self.error('To search by start position, enter the player as well.')
+                return
+            self.search_spot = (spot, set(self.name_owner)) if spot else None
+            self.result_note = ''
+        self.search_progress = {'done': 0, 'total': 0}
         cached = {k[7:]: v for k, v in self.detail_cache.items() if k.startswith('online:') and v}
-        self.search_future = SEARCH.submit(run_search, self.page, self.last_query, self.size_filter, cached)
+        self.search_future = SEARCH.submit(run_search, self.page, self.last_query, self.size_filter, cached,
+                                           self.search_spot, self.map_pos, self.search_progress)
         self.btn_search.setEnabled(False)
         self.update_status()
 
@@ -1761,6 +1871,7 @@ class MainWindow(QMainWindow):
         self.page = page
         if not self.search_more:
             self.results.clear()
+            self.search_checked = 0
         ncols = len(self.results.cols)
         for d in data:
             full = details.get(d['id'])
@@ -1778,7 +1889,12 @@ class MainWindow(QMainWindow):
             self.results.addTopLevelItem(it)
         self.results.sort_by_date()
         self.btn_more.setEnabled(full_page)
-        self.results_caption.setText(f'{self.results.topLevelItemCount()} results (double-click: download and play)')
+        if self.search_spot:
+            self.result_note = (f'   ·   position {self.search_spot[0]}   ·   '
+                                f'{self.search_checked + self.search_progress["total"]} games checked')
+            self.search_checked += self.search_progress['total']
+        self.results_caption.setText(f'{self.results.topLevelItemCount()} results{self.result_note} '
+                                     '(double-click: download and play)')
         self.apply_filter(self.results)
         self.update_status()
 
@@ -1942,36 +2058,28 @@ def fetch_users():
     return names
 
 
-def run_search(page, query, size_filter, cached):
-    """Search pages (small/large team games: filtered by team size, so more pages are fetched), then the
-    full details (OS ratings, mode) of the results in parallel."""
-    data, full_page, fetched = [], False, 0
-    while True:
-        url = f'{API}/replays?page={page}&limit=50' + (f'&{query}' if query else '')
-        r = core.http_json(url)
-        fetched += 1
-        rows = r.get('data') or []
-        full_page = len(rows) >= 50
-        if size_filter == 'team-small':
-            rows = [x for x in rows if core.team_size(x) <= 5]
-        elif size_filter == 'team-large':
-            rows = [x for x in rows if core.team_size(x) >= 6]
-        data += rows
-        if not full_page or len(data) >= 30 or fetched >= 5:
-            break
-        page += 1
-    details = {}
-    missing = []
-    for d in data:
-        gid = d['id']
-        if gid in cached:
-            details[gid] = cached[gid]
-            continue
-        disk = MainWindow.disk_detail(gid)
-        if disk:
-            details[gid] = disk
+def _search_page(page, query, size_filter):
+    r = core.http_json(f'{API}/replays?page={page}&limit=50' + (f'&{query}' if query else ''))
+    rows = r.get('data') or []
+    full_page = len(rows) >= 50
+    if size_filter == 'team-small':
+        rows = [x for x in rows if core.team_size(x) <= 5]
+    elif size_filter == 'team-large':
+        rows = [x for x in rows if core.team_size(x) >= 6]
+    return rows, full_page
+
+
+def _load_details(ids, cached, progress=None, retry=False):
+    """Full details of replays: memory, disk cache, else downloaded in parallel (and kept on disk)."""
+    details, missing = {}, []
+    for gid in ids:
+        d = cached.get(gid) or MainWindow.disk_detail(gid)
+        if d:
+            details[gid] = d
         else:
             missing.append(gid)
+    if progress is not None:
+        progress['done'] += len(details)
 
     def one(gid):
         raw = core.http_get(f'{API}/replays/{gid}')
@@ -1983,6 +2091,7 @@ def run_search(page, query, size_filter, cached):
         except OSError:
             pass
         return d
+    failed = []
     if missing:
         with ThreadPoolExecutor(16) as ex:
             futs = {gid: ex.submit(one, gid) for gid in missing}
@@ -1990,7 +2099,52 @@ def run_search(page, query, size_filter, cached):
                 try:
                     details[gid] = fu.result(timeout=30)
                 except Exception:
-                    pass    # loaded later one by one (the server limits many requests in a short time)
+                    failed.append(gid)  # loaded later one by one (the server limits many requests in a short time)
+                if progress is not None:
+                    progress['done'] += 1
+    if retry:       # the position check needs them now: try again slowly
+        for gid in failed:
+            for _ in range(2):
+                time.sleep(1.5)
+                try:
+                    details[gid] = one(gid)
+                    break
+                except Exception:
+                    pass
+    return details
+
+
+def _on_spot(d, spot, names, map_pos):
+    got, _pos, nums = core.replay_spots(d, map_pos)
+    return any(nums[i] == spot and k.lower() in names for k, i in got.items())
+
+
+def run_search(page, query, size_filter, cached, spot=None, map_pos=None, progress=None):
+    """Search pages (small/large team games: filtered by team size, so more pages are fetched), then the
+    full details (OS ratings, mode) of the results in parallel.
+    spot = (position number, searched names): only games where a searched player started on that numbered
+    position. The server can't filter that, so pages are checked one by one until enough games are found."""
+    data, details, fetched = [], {}, 0
+    while True:
+        rows, full_page = _search_page(page, query, size_filter)
+        fetched += 1
+        if spot:
+            progress['total'] += len(rows)
+            det = _load_details([x['id'] for x in rows], cached, progress, retry=True)
+            for x in rows:
+                d = det.get(x['id'])
+                if d and _on_spot(d, spot[0], spot[1], map_pos):
+                    data.append(x)
+                    details[x['id']] = d
+            if not full_page or len(data) >= 20 or fetched >= 10:
+                break
+        else:
+            data += rows
+            if not full_page or len(data) >= 30 or fetched >= 5:
+                break
+        page += 1
+    if not spot:
+        details = _load_details([x['id'] for x in data], cached)
     return data, full_page, page, details
 
 
