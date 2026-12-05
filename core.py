@@ -39,11 +39,13 @@ APP_DIR = _app_dir()
 os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
+LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
 MAPS_CACHE = os.path.join(APP_DIR, 'maps.txt')
 MAP_POS_CACHE = os.path.join(APP_DIR, 'map_positions.json')
+LOCAL_CACHE = os.path.join(APP_DIR, 'local_replays_cache.json')
 SEEK_LAYOUT = os.path.join(APP_DIR, 'seek_layout.txt')
 MYNAME_FILE = os.path.join(APP_DIR, 'myname.txt')
 LOG_FILE = os.path.join(APP_DIR, 'error.log')
@@ -217,10 +219,26 @@ def replay_game_id(path):
         return None
 
 
+def replay_header_info(path):
+    """Game ID and length in seconds from one read of the replay header."""
+    gid, sec = None, 0
+    try:
+        b = read_replay_bytes(path, 320)
+        if len(b) >= 296:
+            raw = b[280:296].hex()
+            if not re.fullmatch('0+', raw):
+                gid = raw
+        if len(b) >= 316:
+            sec = max(0, struct.unpack_from('<i', b, 312)[0])
+    except (OSError, EOFError, gzip.BadGzipFile):
+        pass
+    return gid, sec
+
+
 def replay_file_info(path):
     """Date, map and engine version from the file name (date falls back to the file time)."""
     name = os.path.splitext(os.path.basename(path))[0]
-    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-\d{2}-\d+_(.+)_([^_]+)$', name)
+    m = re.match(r'^(?:[0-9a-f]+_)?(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-\d{2}-\d+_(.+)_([^_]+)$', name)
     if m:
         return f'{m[1]}-{m[2]}-{m[3]} {m[4]}:{m[5]}', m[6], m[7]
     import datetime
@@ -242,11 +260,13 @@ def find_engine(version):
     if not version:
         return None
     all_e = engines()
+    v = version.strip()
+    v_norec = re.sub(r'^recoil_', '', v)
     for e in all_e:
         n = os.path.basename(e)
-        if n == 'recoil_' + version or n == version:
+        if n in (v, 'recoil_' + v, v_norec, 'recoil_' + v_norec):
             return e
-    short = version.split()[0]
+    short = v_norec.split()[0]
     for e in all_e:
         if short in os.path.basename(e):
             return e
@@ -434,6 +454,31 @@ def fmt_start(iso):
         return str(iso or '')
 
 
+_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+
+
+def fmt_human_date(ymd_hm):
+    """Format 'YYYY-MM-DD HH:MM' as 'Today, 17:31', 'Yesterday, 14:05', '22 Nov, 17:31' or '22 Nov 2025, 17:31'."""
+    import datetime
+    if not ymd_hm:
+        return ''
+    try:
+        dt = datetime.datetime.strptime(ymd_hm[:16], '%Y-%m-%d %H:%M')
+    except ValueError:
+        return ymd_hm
+    today = datetime.date.today()
+    d = dt.date()
+    hm = f'{dt.hour:02d}:{dt.minute:02d}'
+    if d == today:
+        return f'Today, {hm}'
+    if d == today - datetime.timedelta(days=1):
+        return f'Yesterday, {hm}'
+    mon = _MONTHS[dt.month - 1]
+    if d.year == today.year:
+        return f'{dt.day} {mon}, {hm}'
+    return f'{dt.day} {mon} {dt.year}, {hm}'
+
+
 # ---------------------------------------------------------------- numbered start positions
 def _mirror_points(p, W, H):
     """Where position p lands under the usual map symmetries (point, left/right, top/bottom, diagonals)."""
@@ -560,8 +605,303 @@ def is_ai_name(name, user_id):
     return not user_id and bool(re.fullmatch(r'\[[^\]]*\]', name or ''))
 
 
+# ---------------------------------------------------------------- local replay cache
+def load_local_cache():
+    try:
+        with open(LOCAL_CACHE, encoding='utf-8') as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_local_cache(cache):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = LOCAL_CACHE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(cache, fh)
+        os.replace(tmp, LOCAL_CACHE)
+    except OSError:
+        pass
+
+
+def load_local_detail(fname):
+    f = os.path.join(LOCAL_DETAIL_DIR, fname + '.json')
+    if os.path.isfile(f):
+        try:
+            with open(f, encoding='utf-8') as fh:
+                data = json.load(fh)
+                return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def save_local_detail(fname, detail):
+    try:
+        os.makedirs(LOCAL_DETAIL_DIR, exist_ok=True)
+        target = os.path.join(LOCAL_DETAIL_DIR, fname + '.json')
+        tmp = target + '.part'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(detail, fh)
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def _parse_tdf_game(script):
+    """Parse Spring TDF start script into (top_kv, subsections) where subsections maps lower section name -> kv dict."""
+    top, subs = {}, {}
+    stack = []
+    pending_sec = None
+    for raw_line in script.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('//'):
+            continue
+        if line == '{':
+            stack.append(pending_sec)
+            pending_sec = None
+            continue
+        if line == '}':
+            if stack:
+                stack.pop()
+            pending_sec = None
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            pending_sec = line[1:-1].strip().lower()
+            continue
+        if '=' in line:
+            k, v = line.split('=', 1)
+            k = k.strip().lower()
+            v = v.rstrip(';').strip()
+            if len(stack) == 1 and stack[0] == 'game':
+                top[k] = v
+            elif len(stack) == 2 and stack[0] == 'game' and stack[1]:
+                subs.setdefault(stack[1], {})[k] = v
+    return top, subs
+
+
+def enrich_map_info(mp, map_pos):
+    """Fill Map fileName/width/height from map_positions.json when missing."""
+    if not mp or not map_pos:
+        return mp
+    if mp.get('fileName') and mp.get('width') and mp.get('height'):
+        return mp
+    sname = (mp.get('scriptName') or '').strip()
+    if not sname:
+        return mp
+    low = sname.lower()
+    norm = _norm_map_stem(sname)
+    match = None
+    for fn, info in map_pos.items():
+        if (info.get('name') or '').strip().lower() == low:
+            match = (fn, info)
+            break
+    if not match and norm:
+        for fn, info in map_pos.items():
+            if _norm_map_stem(fn) == norm or _norm_map_stem(info.get('name') or '') == norm:
+                match = (fn, info)
+                break
+    if match:
+        fn, info = match
+        mp['fileName'] = fn
+        if info.get('w'):
+            mp['width'] = info['w'] / 512.0
+        if info.get('h'):
+            mp['height'] = info['h'] / 512.0
+    return mp
+
+
+def parse_local_replay(path, map_pos=None):
+    """Extract replay metadata (map, teams, players/AIs, start boxes, start positions, winner, duration)
+    directly from a local .sdfz file in the same schema as the BAR online API."""
+    try:
+        with gzip.open(path, 'rb') as f:
+            raw = f.read()
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return None
+    if len(raw) < 352 or raw[:15] != b'spring demofile':
+        return None
+    hdr_size = struct.unpack_from('<i', raw, 20)[0]
+    if hdr_size < 352 or hdr_size > len(raw):
+        return None
+    (_unix_t, script_sz, demo_sz, game_t, _wall_t, _num_p, _pstat_sz, _pstat_elem,
+     _num_t, _tstat_sz, _tstat_elem, _tstat_per, win_sz) = struct.unpack_from('<Qiiiiiiiiiiii', raw, 296)
+    if script_sz <= 0 or hdr_size + script_sz > len(raw):
+        return None
+    script = raw[hdr_size:hdr_size + script_sz].decode('utf-8', 'replace')
+    top, subs = _parse_tdf_game(script)
+
+    # Winning ally teams (1 byte per winning allyTeamId right after demoStream)
+    winners = set()
+    if demo_sz > 0 and 0 < win_sz <= 64:
+        win_off = hdr_size + script_sz + demo_sz
+        if win_off + win_sz <= len(raw):
+            winners = set(raw[win_off:win_off + win_sz])
+
+    # Pre-game NETMSG_STARTPOS (id=36) packets from the start of demoStream
+    start_pos = {}
+    if demo_sz > 0:
+        pos = hdr_size + script_sz
+        end = min(len(raw), pos + demo_sz)
+        pkts = 0
+        while pos + 8 <= end and pkts < 60000:
+            _gt, plen = struct.unpack_from('<fI', raw, pos)
+            pos += 8
+            if pos + plen > end:
+                break
+            if plen > 0:
+                mid = raw[pos]
+                if mid == 36 and plen >= 16:
+                    _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
+                    if x != 0 or z != 0:
+                        start_pos[tnum] = {'x': round(x), 'z': round(z)}
+                elif mid == 4:      # NETMSG_STARTPLAYING
+                    break
+            pos += plen
+            pkts += 1
+
+    # Parse teams, allyteams, players, AIs
+    teams_info = {}
+    ally_boxes = {}
+    for sec, kv in subs.items():
+        m = re.fullmatch(r'team(\d+)', sec)
+        if m:
+            tid = int(m.group(1))
+            rgb = None
+            parts = (kv.get('rgbcolor') or '').split()
+            if len(parts) >= 3:
+                try:
+                    rgb = {
+                        'r': max(0, min(255, int(round(float(parts[0]) * 255)))),
+                        'g': max(0, min(255, int(round(float(parts[1]) * 255)))),
+                        'b': max(0, min(255, int(round(float(parts[2]) * 255)))),
+                    }
+                except ValueError:
+                    rgb = None
+            sp = start_pos.get(tid)
+            if not sp and kv.get('startposx') and kv.get('startposz'):
+                try:
+                    sp = {'x': round(float(kv['startposx'])), 'z': round(float(kv['startposz']))}
+                except ValueError:
+                    pass
+            try:
+                aid = int(kv.get('allyteam', '0'))
+            except ValueError:
+                aid = 0
+            teams_info[tid] = {
+                'ally': aid,
+                'faction': (kv.get('side') or '').strip() or None,
+                'rgb': rgb,
+                'startPos': sp,
+            }
+            continue
+        m = re.fullmatch(r'allyteam(\d+)', sec)
+        if m:
+            aid = int(m.group(1))
+            try:
+                if all(k in kv for k in ('startrectleft', 'startrecttop', 'startrectright', 'startrectbottom')):
+                    ally_boxes[aid] = {
+                        'left': float(kv['startrectleft']),
+                        'top': float(kv['startrecttop']),
+                        'right': float(kv['startrectright']),
+                        'bottom': float(kv['startrectbottom']),
+                    }
+            except ValueError:
+                pass
+
+    ally_map = {}
+    for aid in set(ally_boxes) | {ti['ally'] for ti in teams_info.values()}:
+        ally_map[aid] = {
+            'allyTeamId': aid,
+            'winningTeam': (aid in winners) if winners else None,
+            'startBox': ally_boxes.get(aid),
+            'Players': [],
+            'AIs': [],
+        }
+
+    for sec, kv in subs.items():
+        if re.fullmatch(r'player\d+', sec):
+            if kv.get('spectator') == '1' or not kv.get('name'):
+                continue
+            try:
+                tid = int(kv.get('team', '-1'))
+            except ValueError:
+                continue
+            ti = teams_info.get(tid)
+            if not ti:
+                continue
+            uid = None
+            acc = kv.get('accountid') or ''
+            if acc.isdigit():
+                uid = int(acc)
+            ally_map[ti['ally']]['Players'].append({
+                'name': kv['name'],
+                'userId': uid,
+                'skill': kv.get('skill'),
+                'faction': ti['faction'],
+                'rgbColor': ti['rgb'],
+                'startPos': ti['startPos'],
+                'teamId': tid,
+            })
+        elif re.fullmatch(r'ai\d+', sec):
+            try:
+                tid = int(kv.get('team', '-1'))
+            except ValueError:
+                continue
+            ti = teams_info.get(tid)
+            if not ti:
+                continue
+            ally_map[ti['ally']]['AIs'].append({
+                'shortName': kv.get('shortname') or kv.get('name') or 'AI',
+                'faction': ti['faction'],
+                'rgbColor': ti['rgb'],
+                'startPos': ti['startPos'],
+                'teamId': tid,
+            })
+
+    ally_teams = [ally_map[aid] for aid in sorted(ally_map)
+                  if ally_map[aid]['Players'] or ally_map[aid]['AIs']]
+    if not ally_teams and not top.get('mapname'):
+        return None
+
+    sizes = [len(t['Players']) + len(t['AIs']) for t in ally_teams]
+    if len(sizes) == 2 and sizes == [1, 1]:
+        preset = 'duel'
+    elif len(sizes) >= 3:
+        preset = 'ffa'
+    else:
+        preset = 'team'
+
+    mp = {'scriptName': top.get('mapname') or ''}
+    enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
+
+    return {
+        '_local': True,
+        'durationMs': max(0, game_t) * 1000,
+        'preset': preset,
+        'Map': mp,
+        'AllyTeams': ally_teams,
+    }
+
+
 # ---------------------------------------------------------------- your own BAR name
+def save_my_name(name):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(MYNAME_FILE, 'w', encoding='utf-8') as f:
+            f.write((name or '').strip())
+    except OSError:
+        pass
+
+
 def my_name():
+    if os.path.isfile(MYNAME_FILE):
+        try:
+            return open(MYNAME_FILE, encoding='utf-8-sig').read().strip() or None
+        except OSError:
+            pass
     name = None
     try:
         logs = [os.path.join(Paths.data, f) for f in os.listdir(Paths.data)
@@ -576,12 +916,7 @@ def my_name():
     except OSError:
         pass
     if name:
-        try:
-            open(MYNAME_FILE, 'w', encoding='utf-8').write(name)
-        except OSError:
-            pass
-    elif os.path.isfile(MYNAME_FILE):
-        name = open(MYNAME_FILE, encoding='utf-8-sig').read().strip()
+        save_my_name(name)
     return name
 
 
@@ -695,19 +1030,117 @@ def install_engine(version, say):
         pass
 
 
-def download_content(game, mapname, say):
-    prds = [os.path.join(e, PR_DOWNLOADER) for e in sorted(engines(), reverse=True)]
-    prds = [p for p in prds if os.path.isfile(p)]
-    if not prds:
+def _norm_map_stem(name):
+    return re.sub(r'[^a-z0-9]+', '_', (name or '').lower()).strip('_')
+
+
+def has_map(mapname):
+    """Whether the map archive (.sd7 / .sdz) is already present in Paths.data/maps."""
+    if not mapname or not Paths.data:
+        return False
+    maps_dir = os.path.join(Paths.data, 'maps')
+    try:
+        entries = [f for f in os.listdir(maps_dir) if f.lower().endswith(('.sd7', '.sdz'))]
+    except OSError:
+        return False
+    by_lower = {f.lower(): f for f in entries}
+    by_stem = {_norm_map_stem(os.path.splitext(f)[0]): f for f in entries}
+
+    def _nonempty(fname):
+        try:
+            return os.path.getsize(os.path.join(maps_dir, fname)) > 0
+        except OSError:
+            return False
+
+    low = mapname.strip().lower()
+    for fn, info in load_map_positions().items():
+        if (info.get('name') or '').strip().lower() == low:
+            for ext in ('', '.sd7', '.sdz'):
+                cand = by_lower.get((fn + ext).lower())
+                if cand and _nonempty(cand):
+                    return True
+
+    norm = _norm_map_stem(mapname)
+    if norm:
+        cand = by_stem.get(norm)
+        if cand and _nonempty(cand):
+            return True
+
+    try:
+        found = http_json(f'{FIND_URL}?category=map&springname={q(mapname)}', timeout=10)
+        if isinstance(found, dict):
+            found = [found]
+        if found and found[0].get('filename'):
+            cand = by_lower.get(found[0]['filename'].lower())
+            if cand:
+                want = int(found[0].get('size') or 0)
+                got = os.path.getsize(os.path.join(maps_dir, cand))
+                if got > 0 and (not want or got == want):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def has_game(game):
+    """Whether the game version's rapid .sdp package is already installed in Paths.data/packages."""
+    if not game or not Paths.data:
+        return False
+    pkg_dir = os.path.join(Paths.data, 'packages')
+    rapid_dir = os.path.join(Paths.data, 'rapid')
+    if not os.path.isdir(pkg_dir) or not os.path.isdir(rapid_dir):
+        return False
+    for root, _dirs, files in os.walk(rapid_dir):
+        if 'versions.gz' not in files:
+            continue
+        vpath = os.path.join(root, 'versions.gz')
+        try:
+            with gzip.open(vpath, 'rt', encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    parts = line.rstrip('\r\n').split(',')
+                    if len(parts) >= 4 and parts[3] == game:
+                        md5 = parts[1].strip()
+                        dep = parts[2].strip()
+                        sdp = os.path.join(pkg_dir, md5 + '.sdp')
+                        if md5 and os.path.isfile(sdp) and os.path.getsize(sdp) > 0:
+                            if not dep:
+                                return True
+        except (OSError, EOFError, gzip.BadGzipFile):
+            continue
+    return False
+
+
+def _pick_pr_downloader(engine_dir=None):
+    cands = []
+    if engine_dir:
+        cands.append(os.path.join(engine_dir, PR_DOWNLOADER))
+    by_mtime = sorted(engines(), key=lambda e: os.path.getmtime(e), reverse=True)
+    cands += [os.path.join(e, PR_DOWNLOADER) for e in by_mtime]
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def download_content(game, mapname, say, engine_dir=None):
+    need_game = bool(game) and not has_game(game)
+    need_map = bool(mapname) and not has_map(mapname)
+    if not need_game and not need_map:
+        return
+    prd = _pick_pr_downloader(engine_dir)
+    if not prd:
         say('Note: pr-downloader not found, map and game version are not checked.')
         return
     env = dict(os.environ, PRD_HTTP_SEARCH_URL=FIND_URL, PRD_RAPID_USE_STREAMER='false',
                PRD_RAPID_REPO_MASTER=REPO_MASTER)
-    args = [prds[0], '--filesystem-writepath', Paths.data]
-    if game:
+    args = [prd, '--filesystem-writepath', Paths.data]
+    if need_game:
         args += ['--download-game', game]
-    if mapname:
+    if need_map:
         args += ['--download-map', mapname]
+    what = 'Downloading map & game version' if (need_game and need_map) else \
+        'Downloading map' if need_map else 'Downloading game version'
+    say(what + '…', step=3)
     # pr-downloader prints "[Progress]  54% [=====   ] 1234/5678" while it downloads.
     proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             creationflags=NO_WINDOW)
@@ -721,7 +1154,7 @@ def download_content(game, mapname, say):
         hits = re.findall(rb'\[Progress\]\s*(\d+)%\s*\[[^\]]*\]\s*(\d+)/(\d+)', buf)
         if hits:
             pct, done, total = (int(x) for x in hits[-1])
-            say('Downloading map & game version', min(pct, 100), fmt_mb(done, total), 3)
+            say(what, min(pct, 100), fmt_mb(done, total), 3)
     code = proc.wait()
     say(base, step=3)
     if code != 0:
@@ -749,10 +1182,12 @@ def prepare_replay(kind, value, say):
     if not ver:
         raise RuntimeError('Could not read the engine version from the replay.')
     say(f'Checking engine {ver}…', step=2)
-    if not find_engine(ver):
+    eng = find_engine(ver)
+    if not eng:
         install_engine(ver, say)
+        eng = find_engine(ver)
     game, mapname = replay_script_info(replay)
     if game or mapname:
         say(f'Checking map ({mapname}) and game version…', step=3)
-        download_content(game, mapname, say)
+        download_content(game, mapname, say, engine_dir=eng)
     return replay
