@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -586,7 +587,10 @@ def map_spots(map_pos, mp):
         pos = [p for p in pos if 0 <= p['x'] <= W and 0 <= p['z'] <= H]
     if len(pos) < 4:        # duel maps: two spots, numbers say nothing there
         return [], []
-    return pos, position_numbers(pos, W, H)
+    nums = position_numbers(pos, W, H)
+    # The server's list is out of date for some maps: where players really start wins.
+    learned = learned_spots(mp.get('fileName') or '', pos, nums, W, H)
+    return learned if learned else (pos, nums)
 
 
 def replay_spots(detail, map_pos):
@@ -601,6 +605,227 @@ def replay_spots(detail, map_pos):
             if sp and sp.get('x') is not None and sp.get('z') is not None:
                 players[player_key(pl)] = (sp['x'], sp['z'])
     return assign_positions(players, pos), pos, nums
+
+
+# ---------------------------------------------------------------- start spots learned from real games
+# The start positions the server lists for a map are taken from the map file, and for some maps they are
+# out of date (spots were moved in a later version). So the real start points of games seen before are
+# kept per map (from the replay details this app loads anyway), grouped into spots, and used instead.
+START_POINTS_FILE = os.path.join(APP_DIR, 'start_points.json')
+SPOT_RADIUS = 350           # players placed within this distance of each other stand on the same spot
+_spot_lock = threading.Lock()
+_spot_points = None         # {map file name: {game id: [[x, z], ...]}} once loaded
+_spot_dirty = False
+_learned = {}               # map file name -> (games used, result or None)
+
+
+def _starts_of(detail):
+    pts = []
+    for t in detail.get('AllyTeams') or []:
+        for pl in players_of(t) + ais_of(t):
+            sp = pl.get('startPos')
+            if sp and isinstance(sp.get('x'), (int, float)) and isinstance(sp.get('z'), (int, float)):
+                pts.append([round(sp['x']), round(sp['z'])])
+    return pts
+
+
+def _add_starts(store, gid, detail):
+    fn = ((detail or {}).get('Map') or {}).get('fileName')
+    if not fn or not gid:
+        return False
+    games = store.setdefault(fn, {})
+    if gid in games:
+        return False
+    pts = _starts_of(detail)
+    if not pts:
+        return False
+    games[gid] = pts
+    while len(games) > 400:                 # keep the newest games
+        games.pop(next(iter(games)))
+    return True
+
+
+def record_starts(gid, detail):
+    """Remember where the players of a game started (called for every replay detail that is loaded)."""
+    global _spot_dirty
+    with _spot_lock:
+        if _spot_points is not None and _add_starts(_spot_points, gid, detail):
+            _spot_dirty = True
+
+
+def load_start_points():
+    """Load the remembered start points; the first time, they are collected from the replay details
+    already on disk. Runs in the background."""
+    global _spot_points, _spot_dirty
+    store, found = {}, False
+    try:
+        with open(START_POINTS_FILE, encoding='utf-8') as fh:
+            store = json.load(fh)
+        found = isinstance(store, dict)
+    except (OSError, ValueError):
+        pass
+    if not found:
+        store = {}
+        try:
+            names = os.listdir(DETAIL_CACHE_DIR)
+        except OSError:
+            names = []
+        for name in names:
+            if name.endswith('.json'):
+                try:
+                    with open(os.path.join(DETAIL_CACHE_DIR, name), encoding='utf-8') as fh:
+                        d = json.load(fh)
+                    _add_starts(store, name[:-5], d.get('data', d) if isinstance(d, dict) else None)
+                except (OSError, ValueError, AttributeError):
+                    pass
+    with _spot_lock:
+        if _spot_points:                    # games recorded meanwhile
+            for fn, games in _spot_points.items():
+                store.setdefault(fn, {}).update(games)
+        _spot_points = store
+        _spot_dirty = not found
+        _learned.clear()
+    save_start_points()
+
+
+def save_start_points():
+    global _spot_dirty
+    with _spot_lock:
+        if not _spot_dirty or _spot_points is None:
+            return
+        data = json.dumps(_spot_points, separators=(',', ':'))
+        _spot_dirty = False
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = START_POINTS_FILE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(data)
+        os.replace(tmp, START_POINTS_FILE)
+    except OSError:
+        pass
+
+
+def _cluster(points, r):
+    """Group points that lie close together. Returns [(x, z, count)], biggest groups first, and the
+    number of points that belong to a group."""
+    cell = {}
+    for p in points:
+        cell.setdefault((int(p[0] // r), int(p[1] // r)), []).append(p)
+
+    def near(x, z):
+        cx, cz = int(x // r), int(z // r)
+        return [q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in cell.get((cx + i, cz + j), ())
+                if (q[0] - x) ** 2 + (q[1] - z) ** 2 < r * r]
+    dens = sorted(points, key=lambda p: -len(near(p[0], p[1])))
+    centers = []
+    for p in dens:
+        if any((p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 < (r * 1.2) ** 2 for c in centers):
+            continue
+        mem = near(p[0], p[1])
+        x = sum(q[0] for q in mem) / len(mem)
+        z = sum(q[1] for q in mem) / len(mem)
+        mem = near(x, z)
+        if mem:
+            x = sum(q[0] for q in mem) / len(mem)
+            z = sum(q[1] for q in mem) / len(mem)
+        if mem and not any((x - c[0]) ** 2 + (z - c[1]) ** 2 < r * r for c in centers):
+            centers.append((x, z, len(mem)))
+    return sorted(centers, key=lambda c: -c[2])
+
+
+def _number_spots(spots, api_pos, api_nums, W, H):
+    """Numbers for learned spots: the number of the listed position at the same place; spots that
+    were moved get the number of the listed position(s) nearest to them that no spot matched, so
+    opposite spots keep sharing a number."""
+    n = len(spots)
+    nums = [None] * n
+    pairs = sorted(((s['x'] - a['x']) ** 2 + (s['z'] - a['z']) ** 2, i, j)
+                   for i, s in enumerate(spots) for j, a in enumerate(api_pos))
+    used = set()
+    for d2, i, j in pairs:
+        if d2 > 500 ** 2:
+            break
+        if nums[i] is None and j not in used:
+            nums[i] = api_nums[j]
+            used.add(j)
+    tol = max(W, H) * 0.06
+    # Which mirroring makes two spots "opposite" on this map: the one the matched pairs agree on.
+    votes = [0] * len(_mirror_points(spots[0], W, H)) if spots else []
+    for i in range(n):
+        for k in range(i + 1, n):
+            if nums[i] is not None and nums[i] == nums[k]:
+                for t, (x, z) in enumerate(_mirror_points(spots[i], W, H)):
+                    if abs(x - spots[k]['x']) < tol and abs(z - spots[k]['z']) < tol:
+                        votes[t] += 1
+    best = max(range(len(votes)), key=lambda t: votes[t]) if votes and max(votes) else None
+
+    paired = len(set(api_nums)) < len(api_nums)     # the map numbers opposite spots alike
+
+    def opposite(a, b):
+        if not paired:
+            return False
+        if best is None:
+            return _is_mirror(a, b, W, H, tol)
+        x, z = _mirror_points(a, W, H)[best]
+        return abs(x - b['x']) < tol and abs(z - b['z']) < tol
+    taken = {x for x in nums if x is not None}
+    free = [j for j in range(len(api_pos)) if j not in used and api_nums[j] not in taken]
+    nxt = max(api_nums + [0]) + 1
+    for i in range(n):
+        if nums[i] is not None:
+            continue
+        group = [i] + [k for k in range(n) if k != i and nums[k] is None
+                       and opposite(spots[i], spots[k])][:1]
+        partner = next((k for k in range(n) if nums[k] is not None and k != i
+                        and opposite(spots[i], spots[k])
+                        and sum(1 for m in nums if m == nums[k]) < 2), None)
+        if partner is not None:                 # its opposite spot is known
+            num = nums[partner]
+            group = [i]
+        elif free:
+            j = min(free, key=lambda j: min((spots[g]['x'] - api_pos[j]['x']) ** 2 +
+                                            (spots[g]['z'] - api_pos[j]['z']) ** 2 for g in group))
+            num = api_nums[j]
+            free = [k for k in free if api_nums[k] != num]
+        else:
+            num, nxt = nxt, nxt + 1
+        for g in group:
+            nums[g] = num
+    return nums
+
+
+def learned_spots(fn, api_pos, api_nums, W, H):
+    """(positions, numbers) from where players of this map really started, or None if there are too
+    few games, or players place themselves freely on this map."""
+    with _spot_lock:
+        games = (_spot_points or {}).get(fn)
+        if not games or len(games) < 8:
+            return None
+        count = len(games)
+        old = _learned.get(fn)
+        if old and (count - old[0]) < max(10, old[0] // 10):
+            return old[1]
+        pts = [p for g in games.values() for p in g]
+    pts = [p for p in pts if 0 < p[0] < W and 0 < p[1] < H]      # (0, 0): did not place
+    result = None
+    if not pts:
+        with _spot_lock:
+            _learned[fn] = (count, None)
+        return None
+    centers = _cluster(pts, SPOT_RADIUS)
+    big = [c for c in centers if c[2] >= max(3, count * 0.15)]
+    on_spot = sum(c[2] for c in big) / len(pts)
+    r2 = (SPOT_RADIUS + 100) ** 2
+    api_fit = sum(1 for p in pts if any((p[0] - a['x']) ** 2 + (p[1] - a['z']) ** 2 < r2 for a in api_pos)) / len(pts)
+    # Only where the listed positions clearly don't fit, and the games show clear fixed spots
+    # (on maps where players place freely, the listed positions are kept).
+    if len(big) >= 4 and on_spot >= 0.85 and api_fit < 0.85 and on_spot - api_fit >= 0.15:
+        spots = [{'x': round(c[0]), 'z': round(c[1])} for c in big]
+        spots.sort(key=lambda s: (s['x'], s['z']))
+        result = (spots, _number_spots(spots, api_pos, api_nums, W, H))
+    with _spot_lock:
+        _learned[fn] = (count, result)
+    return result
 
 
 def is_ai_name(name, user_id):

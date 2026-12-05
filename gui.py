@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 from collections import Counter, deque
@@ -1098,6 +1099,9 @@ class MainWindow(QMainWindow):
         self.map_pos = core.load_map_positions()    # map file name -> numbered start positions
         self.spot_cache = {}
         self.maps_future = None if core.file_fresh(core.MAP_POS_CACHE, 3) else POOL.submit(core.fetch_maps)
+        self.spots_future = POOL.submit(core.load_start_points)    # where players really start, per map
+        self.search_cancel = None
+        self.searched_once = False
         self.online_ready = False
         self.page = 1
         self.last_query = ''
@@ -1354,6 +1358,8 @@ class MainWindow(QMainWindow):
         self.txt_player.installEventFilter(self)
         self.cmb_map.lineEdit().returnPressed.connect(lambda: self.search(False))
         self.cmb_map.currentTextChanged.connect(lambda _t: self.update_pos_combo())
+        # choosing another position after a search searches again right away
+        self.cmb_pos.activated.connect(lambda _i: self.search(False) if self.searched_once else None)
         self.local_date.changed.connect(lambda: self.apply_filter(self.list))
         self.local_mode.currentTextChanged.connect(lambda *_: self.apply_filter(self.list))
         self.local_result.currentTextChanged.connect(lambda *_: self.apply_filter(self.list))
@@ -1666,6 +1672,9 @@ class MainWindow(QMainWindow):
             self.finish_search()
         elif self.search_future and self.search_spot:
             self.update_status()        # progress of the position check
+        if self.spots_future and self.spots_future.done():
+            self.spots_future = None
+            self.set_map_positions(self.map_pos)
         if self.maps_future and self.maps_future.done():
             try:
                 self.set_map_positions(self.maps_future.result())
@@ -1735,6 +1744,7 @@ class MainWindow(QMainWindow):
                             os.makedirs(core.DETAIL_CACHE_DIR, exist_ok=True)
                             with open(os.path.join(core.DETAIL_CACHE_DIR, m.group(1) + '.json'), 'wb') as fh:
                                 fh.write(raw)
+                            core.record_starts(m.group(1), d)
                     except (ValueError, OSError):
                         d = False
                 key = p['key']
@@ -1800,6 +1810,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._save_local_cache(force=True)
+        core.save_start_points()
         super().closeEvent(e)
 
     def detail_downloads(self):
@@ -2296,7 +2307,10 @@ class MainWindow(QMainWindow):
 
     def search(self, more):
         if self.search_future:
-            return
+            if more:
+                return
+            self.search_cancel.set()        # a new search replaces the running one
+            self.search_future = None
         self.hide_suggestions()
         if more:
             self.page += 1
@@ -2324,15 +2338,21 @@ class MainWindow(QMainWindow):
             self.result_note = ''
         self.search_progress = {'done': 0, 'total': 0}
         cached = {k[7:]: v for k, v in self.detail_cache.items() if k.startswith('online:') and v}
+        self.search_cancel = threading.Event()
+        self.searched_once = True
+        if not more:
+            self.results.clear()
+            self.results_caption.setText('Searching…')
         self.search_future = SEARCH.submit(run_search, self.page, self.last_query, self.size_filter, cached,
-                                           self.search_spot, self.map_pos, self.search_progress)
-        self.btn_search.setEnabled(False)
+                                           self.search_spot, self.map_pos, self.search_progress, self.search_cancel)
+        self.btn_more.setEnabled(False)
         self.update_status()
 
     def finish_search(self):
         f = self.search_future
         self.search_future = None
-        self.btn_search.setEnabled(True)
+        self.spot_cache.clear()             # spots may have been learned from the games just loaded
+        core.save_start_points()
         try:
             data, full_page, page, details = f.result()
         except Exception as ex:
@@ -2541,7 +2561,7 @@ def _search_page(page, query, size_filter):
     return rows, full_page
 
 
-def _load_details(ids, cached, progress=None, retry=False):
+def _load_details(ids, cached, progress=None, retry=False, cancel=None):
     """Full details of replays: memory, disk cache, else downloaded in parallel (and kept on disk)."""
     details, missing = {}, []
     for gid in ids:
@@ -2562,6 +2582,7 @@ def _load_details(ids, cached, progress=None, retry=False):
                 fh.write(raw)
         except OSError:
             pass
+        core.record_starts(gid, d)
         return d
     failed = []
     if missing:
@@ -2577,6 +2598,8 @@ def _load_details(ids, cached, progress=None, retry=False):
     if retry:       # the position check needs them now: try again slowly
         for gid in failed:
             for _ in range(2):
+                if cancel is not None and cancel.is_set():
+                    return details
                 time.sleep(1.5)
                 try:
                     details[gid] = one(gid)
@@ -2586,28 +2609,40 @@ def _load_details(ids, cached, progress=None, retry=False):
     return details
 
 
-def _on_spot(d, spot, names, map_pos):
+def _on_spot(d, spot, names, ids, map_pos):
+    """Whether a searched player (by name, or by account ID for games under an old name) started on
+    the numbered position spot."""
     got, _pos, nums = core.replay_spots(d, map_pos)
-    return any(nums[i] == spot and k.lower() in names for k, i in got.items())
+    uid = {core.player_key(p): p.get('userId') for t in d.get('AllyTeams') or [] for p in core.players_of(t)}
+    return any(nums[i] == spot and (k.lower() in names or uid.get(k) in ids) for k, i in got.items())
 
 
-def run_search(page, query, size_filter, cached, spot=None, map_pos=None, progress=None):
+def _searched_ids(details, names):
+    """Account IDs of the searched players: the server also finds their games under former names."""
+    return {p['userId'] for d in details for t in d.get('AllyTeams') or [] for p in core.players_of(t)
+            if p.get('userId') and str(p.get('name') or '').lower() in names}
+
+
+def run_search(page, query, size_filter, cached, spot=None, map_pos=None, progress=None, cancel=None):
     """Search pages (small/large team games: filtered by team size, so more pages are fetched), then the
     full details (OS ratings, mode) of the results in parallel.
     spot = (position number, searched names): only games where a searched player started on that numbered
     position. The server can't filter that, so pages are checked one by one until enough games are found."""
     data, details, fetched = [], {}, 0
+    checked = []                # (row, detail) of every game looked at in position mode
     while True:
+        if cancel is not None and cancel.is_set():
+            return [], False, page, {}
         rows, full_page = _search_page(page, query, size_filter)
         fetched += 1
         if spot:
             progress['total'] += len(rows)
-            det = _load_details([x['id'] for x in rows], cached, progress, retry=True)
-            for x in rows:
-                d = det.get(x['id'])
-                if d and _on_spot(d, spot[0], spot[1], map_pos):
-                    data.append(x)
-                    details[x['id']] = d
+            det = _load_details([x['id'] for x in rows], cached, progress, retry=True, cancel=cancel)
+            checked += [(x, det[x['id']]) for x in rows if det.get(x['id'])]
+            ids = _searched_ids([d for _x, d in checked], spot[1])
+            hits = [(x, d) for x, d in checked if _on_spot(d, spot[0], spot[1], ids, map_pos)]
+            data = [x for x, _d in hits]
+            details = {x['id']: d for x, d in hits}
             if not full_page or len(data) >= 20 or fetched >= 10:
                 break
         else:
