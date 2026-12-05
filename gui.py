@@ -1824,8 +1824,10 @@ class MainWindow(QMainWindow):
         name = (name or '').strip()
         if name == self.my_name_selected:
             return
-        self.my_name_selected = name
         core.save_my_name(name)
+        if not name:                        # cleared: back to the automatically found name
+            name = core.my_name() or ''
+        self.my_name_selected = name
         self.my_names.clear()
         self.my_ids.clear()
         if name:

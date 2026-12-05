@@ -40,6 +40,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
+LOCAL_PARSER_VERSION = 2      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -47,7 +48,8 @@ MAPS_CACHE = os.path.join(APP_DIR, 'maps.txt')
 MAP_POS_CACHE = os.path.join(APP_DIR, 'map_positions.json')
 LOCAL_CACHE = os.path.join(APP_DIR, 'local_replays_cache.json')
 SEEK_LAYOUT = os.path.join(APP_DIR, 'seek_layout.txt')
-MYNAME_FILE = os.path.join(APP_DIR, 'myname.txt')
+MYNAME_FILE = os.path.join(APP_DIR, 'myname.txt')                 # found automatically
+MYNAME_MANUAL_FILE = os.path.join(APP_DIR, 'myname_manual.txt')   # chosen by the user
 LOG_FILE = os.path.join(APP_DIR, 'error.log')
 
 
@@ -632,7 +634,8 @@ def load_local_detail(fname):
         try:
             with open(f, encoding='utf-8') as fh:
                 data = json.load(fh)
-                return data if isinstance(data, dict) else None
+            if isinstance(data, dict) and not (data.get('_local') and data.get('_parser') != LOCAL_PARSER_VERSION):
+                return data
         except (OSError, ValueError):
             pass
     return None
@@ -740,27 +743,35 @@ def parse_local_replay(path, map_pos=None):
         if win_off + win_sz <= len(raw):
             winners = set(raw[win_off:win_off + win_sz])
 
-    # Pre-game NETMSG_STARTPOS (id=36) packets from the start of demoStream
+    # Pre-game NETMSG_STARTPOS (id=36) packets from the start of demoStream. The game can still move
+    # players during the start countdown, so read on until NETMSG_STARTPLAYING (id=4) with countdown 0.
+    # Recordings of games that were left early have no game time in the header: then the length of
+    # the recording (from the real start to the last packet) is used, so the whole stream is read.
     start_pos = {}
-    if demo_sz > 0:
+    stream_sz = demo_sz if demo_sz > 0 else len(raw) - hdr_size - script_sz
+    started_at = last_t = None
+    if stream_sz > 0:
         pos = hdr_size + script_sz
-        end = min(len(raw), pos + demo_sz)
-        pkts = 0
-        while pos + 8 <= end and pkts < 60000:
-            _gt, plen = struct.unpack_from('<fI', raw, pos)
+        end = min(len(raw), pos + stream_sz)
+        while pos + 8 <= end:
+            t, plen = struct.unpack_from('<fI', raw, pos)
             pos += 8
             if pos + plen > end:
                 break
-            if plen > 0:
+            last_t = t
+            if plen > 0 and started_at is None:
                 mid = raw[pos]
                 if mid == 36 and plen >= 16:
                     _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
                     if x != 0 or z != 0:
                         start_pos[tnum] = {'x': round(x), 'z': round(z)}
-                elif mid == 4:      # NETMSG_STARTPLAYING
-                    break
+                elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
+                    started_at = t
+                    if game_t > 0:
+                        break
             pos += plen
-            pkts += 1
+    if game_t <= 0 and started_at is not None and last_t:
+        game_t = int(max(0, last_t - started_at))
 
     # Parse teams, allyteams, players, AIs
     teams_info = {}
@@ -879,6 +890,7 @@ def parse_local_replay(path, map_pos=None):
 
     return {
         '_local': True,
+        '_parser': LOCAL_PARSER_VERSION,
         'durationMs': max(0, game_t) * 1000,
         'preset': preset,
         'Map': mp,
@@ -888,20 +900,33 @@ def parse_local_replay(path, map_pos=None):
 
 # ---------------------------------------------------------------- your own BAR name
 def save_my_name(name):
+    """Remember a name the user chose by hand. An empty name goes back to automatic detection."""
+    name = (name or '').strip()
     try:
-        os.makedirs(APP_DIR, exist_ok=True)
-        with open(MYNAME_FILE, 'w', encoding='utf-8') as f:
-            f.write((name or '').strip())
+        if name:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(MYNAME_MANUAL_FILE, 'w', encoding='utf-8') as f:
+                f.write(name)
+        elif os.path.isfile(MYNAME_MANUAL_FILE):
+            os.remove(MYNAME_MANUAL_FILE)
     except OSError:
         pass
 
 
+def _read_name(path):
+    try:
+        return open(path, encoding='utf-8-sig').read().strip() or None
+    except OSError:
+        return None
+
+
 def my_name():
-    if os.path.isfile(MYNAME_FILE):
-        try:
-            return open(MYNAME_FILE, encoding='utf-8-sig').read().strip() or None
-        except OSError:
-            pass
+    """The name chosen by hand, otherwise the name BAR used last (from its infolog, checked every
+    start, so a renamed account is picked up), otherwise the last name found."""
+    if os.path.isfile(MYNAME_MANUAL_FILE):
+        name = _read_name(MYNAME_MANUAL_FILE)
+        if name:
+            return name
     name = None
     try:
         logs = [os.path.join(Paths.data, f) for f in os.listdir(Paths.data)
@@ -915,8 +940,14 @@ def my_name():
                 break
     except OSError:
         pass
-    if name:
-        save_my_name(name)
+    if not name:
+        return _read_name(MYNAME_FILE)
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(MYNAME_FILE, 'w', encoding='utf-8') as f:
+            f.write(name)
+    except OSError:
+        pass
     return name
 
 
@@ -1111,11 +1142,11 @@ def has_game(game):
 
 
 def _pick_pr_downloader(engine_dir=None):
-    cands = []
+    # The newest engine's pr-downloader knows the current download servers best; the replay's own
+    # (possibly years old) engine is only a fallback.
+    cands = [os.path.join(e, PR_DOWNLOADER) for e in sorted(engines(), reverse=True)]
     if engine_dir:
         cands.append(os.path.join(engine_dir, PR_DOWNLOADER))
-    by_mtime = sorted(engines(), key=lambda e: os.path.getmtime(e), reverse=True)
-    cands += [os.path.join(e, PR_DOWNLOADER) for e in by_mtime]
     for p in cands:
         if os.path.isfile(p):
             return p
