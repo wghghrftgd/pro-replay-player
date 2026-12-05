@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import types
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QSize, QUrl, QEvent, QFileInfo, QDate, Signal
@@ -39,7 +39,47 @@ TEAM_COLORS = [QColor(60, 200, 60), QColor(225, 60, 50), QColor(60, 120, 235), Q
 FACTION_TINT = {'armada': QColor(40, 110, 240), 'cortex': QColor(220, 30, 30),
                 'legion': QColor(40, 200, 40), 'random': QColor(200, 200, 200)}
 MODES = {'All modes': '','Duel (1v1)': 'duel', 'Small team': 'team-small', 'Large team': 'team-large', 'FFA': 'ffa'}
+LOCAL_MODES = ['All modes', 'Duel (1v1)', 'Small team', 'Large team', 'FFA', 'PvE', 'Custom', 'Not online']
+LOCAL_RESULTS = ['All results', 'Won', 'Lost', 'Played', 'Not played']
+MODE_TAGS = (
+    ('duel',       (QColor(42, 74, 128),  QColor(170, 210, 255))),
+    ('small',      (QColor(36, 94, 86),   QColor(150, 235, 220))),
+    ('large',      (QColor(78, 58, 128),  QColor(210, 190, 255))),
+    ('ffa',        (QColor(125, 58, 92),  QColor(255, 190, 220))),
+    ('pve',        (QColor(126, 76, 36),  QColor(255, 212, 160))),
+    ('custom',     (QColor(92, 86, 44),   QColor(240, 232, 175))),
+    ('not online', (QColor(52, 56, 66),   MUTED)),
+)
 ROLE = Qt.UserRole + 1
+
+
+def mode_tag_colors(label):
+    low = (label or '').strip().lower()
+    for prefix, colors in MODE_TAGS:
+        if low.startswith(prefix):
+            return colors
+    return QColor(58, 63, 74), FG
+
+
+def matches_local_mode(mode_text, filt, is_local_only=False):
+    if not filt or filt == 'All modes':
+        return True
+    low = (mode_text or '').strip().lower()
+    if filt == 'Duel (1v1)':
+        return low.startswith('duel')
+    if filt == 'Small team':
+        return low.startswith('small')
+    if filt == 'Large team':
+        return low.startswith('large')
+    if filt == 'FFA':
+        return low.startswith('ffa')
+    if filt == 'PvE':
+        return low.startswith('pve')
+    if filt == 'Custom':
+        return low.startswith('custom')
+    if filt == 'Not online':
+        return low == 'not online' or bool(is_local_only)
+    return True
 
 
 def css(c):
@@ -406,8 +446,23 @@ class ReplayList(QTreeWidget):
         return [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
 
 
+class ReplayItem(QTreeWidgetItem):
+    """Tree item that sorts the Date column by its raw ISO timestamp rather than the human-friendly label."""
+
+    def __lt__(self, other):
+        tw = self.treeWidget()
+        col = tw.sortColumn() if tw else 0
+        if col == 0:
+            t1, t2 = self.data(0, ROLE), other.data(0, ROLE)
+            d1 = getattr(t1, 'date', None) if t1 else None
+            d2 = getattr(t2, 'date', None) if t2 else None
+            if d1 is not None and d2 is not None:
+                return d1 < d2
+        return super().__lt__(other)
+
+
 class ListDelegate(QStyledItemDelegate):
-    """Draws all cells: faction icons and OS next to player names, Won/Lost in colour."""
+    """Draws all cells: coloured mode tags, faction icons and OS next to player names, Won/Lost in colour."""
 
     def sizeHint(self, option, index):
         return QSize(50, 24)
@@ -427,6 +482,22 @@ class ListDelegate(QStyledItemDelegate):
         key = lv.cols[index.column()]
         teams = tag.teams if tag else None
         flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine
+        if key == 'mode':
+            label = item.text(index.column()) if item else ''
+            if label:
+                bg_c, fg_c = mode_tag_colors(label)
+                max_w = max(20, b.width() - 10)
+                shown = fm.elidedText(label, Qt.ElideRight, max(8, max_w - 14))
+                pw = min(max_w, fm.horizontalAdvance(shown) + 14)
+                pr = QRectF(b.x() + 5, b.y() + (b.height() - 18) / 2, pw, 18)
+                p.setRenderHint(QPainter.Antialiasing)
+                p.setPen(Qt.NoPen)
+                p.setBrush(bg_c)
+                p.drawRoundedRect(pr, 9, 9)
+                p.setPen(fg_c)
+                p.drawText(pr.toRect(), Qt.AlignCenter, shown)
+            p.restore()
+            return
         if key not in ('players', 'result') or not teams:
             p.setPen(FG)
             p.drawText(QRect(b.x() + 6, b.y(), b.width() - 8, b.height()), flags,
@@ -572,9 +643,9 @@ class MapPreview(QWidget):
             self.sel_team = max(0, i)
             self.update()
 
-    def set_key(self, key, url):
+    def set_key(self, key, url, pending=False):
         self.key = key
-        if key:
+        if key and not pending:
             d = self.app.detail_cache.get(key)
             if d is None:
                 if url:
@@ -660,6 +731,8 @@ class MapPreview(QWidget):
         sub = [core.mode_label(d)]
         if d.get('durationMs'):
             sub.append(core.fmt_duration(d['durationMs'] / 1000))
+        if d.get('_local'):
+            sub.append('local replay')
         p.setFont(app.title_font)
         p.setPen(FG)
         p.drawText(QRect(10, 8, W - 20, 24), Qt.AlignLeft | Qt.AlignVCenter,
@@ -721,7 +794,8 @@ class MapPreview(QWidget):
         else:
             p.fillRect(map_rect, INPUT)
             p.setPen(MUTED)
-            p.drawText(map_rect, Qt.AlignCenter, 'No map image available' if img is False else 'Loading map…')
+            p.drawText(map_rect, Qt.AlignCenter,
+                       'No map image available' if (img is False or not mp.get('fileName')) else 'Loading map…')
         p.setRenderHint(QPainter.Antialiasing)
 
         # Start boxes, one colour per team
@@ -997,10 +1071,20 @@ class MainWindow(QMainWindow):
         self.detail_cache = {}      # key -> replay details, or False when there is no online data
         self.map_images = {}        # map file name -> QPixmap, or False when there is none
         self.pending = []           # running downloads: {kind, key, url, future}
+        self.header_cache = {}      # path -> (game_id, length_seconds)
+        self.header_pending = {}    # path -> Future[(game_id, length_seconds)]
+        self.local_parse_pending = {}   # path -> Future[detail_dict | None]
+        self.local_parse_queue = deque()
+        self.local_cache = core.load_local_cache()  # filename -> {size, mtime, gid, sec, status, checked_at}
+        self._local_cache_dirty = False
+        self._local_cache_last_save = time.monotonic()
+        self._file_stats = {}       # path -> (size, int_mtime)
+        self._player_choices = []
         self.detail_tries = {}
         self.detail_queue = deque()     # online results whose details are still missing
         self.local_queue = deque()      # local replays whose details are still missing
         self.icons = {}
+        self.my_name_selected = ''
         self.my_names = set()       # lower case
         self.my_ids = set()
         self.name_owner = {}        # searched name (and old names), lower case -> number of the searched player
@@ -1043,11 +1127,21 @@ class MainWindow(QMainWindow):
 
         # Load everything before the window becomes visible
         self.show_page('local')
-        me = core.my_name()
+        me = core.my_name() or ''
+        self.my_name_selected = me
         if me:
             self.my_names.add(me.lower())
+            self.cmb_me.blockSignals(True)
+            self.cmb_me.setEditText(me)
+            self.cmb_me.blockSignals(False)
         self.icons = {k: QPixmap(v) for k, v in core.extract_faction_icons().items()}
         self.load_list()
+        if self.my_names:
+            # Second pass ensures aliases learned from newer replays apply to older ones too.
+            for k, d in self.detail_cache.items():
+                if k.startswith('local:') and d:
+                    self.add_my_aliases(d)
+        self._refresh_player_choices()
 
     def _bar_icon(self):
         # The app's own logo (title bar, taskbar, Alt+Tab)
@@ -1079,6 +1173,21 @@ class MainWindow(QMainWindow):
         self.tab_online.clicked.connect(lambda: self.show_page('online'))
         nav.addWidget(tabbar)
         nav.addStretch(1)
+        lbl_me = QLabel('Player:')
+        lbl_me.setProperty('muted', True)
+        self.cmb_me = QComboBox()
+        self.cmb_me.setEditable(True)
+        self.cmb_me.setInsertPolicy(QComboBox.NoInsert)
+        self.cmb_me.setMinimumWidth(190)
+        self.cmb_me.setToolTip('Your BAR player name used for the Result column and map highlight in My Replays')
+        self.cmb_me.lineEdit().setPlaceholderText('Your player name…')
+        self.cmb_me.lineEdit().setClearButtonEnabled(True)
+        self.cmb_me.activated.connect(lambda _i: self.set_my_name(self.cmb_me.currentText()))
+        self.cmb_me.lineEdit().returnPressed.connect(lambda: self.set_my_name(self.cmb_me.currentText()))
+        self.cmb_me.lineEdit().editingFinished.connect(lambda: self.set_my_name(self.cmb_me.currentText()))
+        nav.addWidget(lbl_me)
+        nav.addSpacing(6)
+        nav.addWidget(self.cmb_me)
         outer.addLayout(nav)
 
         self.pages = QStackedWidget()
@@ -1096,19 +1205,35 @@ class MainWindow(QMainWindow):
         ll.setSpacing(0)
         self.drop = DropZone(self)
         ll.addWidget(self.drop)
-        fl = QHBoxLayout()
-        fl.setContentsMargins(0, 10, 0, 0)
-        fl.setSpacing(10)
-        self.local_date = DateRange()
+        fl1 = QHBoxLayout()
+        fl1.setContentsMargins(0, 10, 0, 0)
+        fl1.setSpacing(10)
+        self.local_player = filter_box('Filter player (several: comma)')
         self.local_map = filter_box('Filter map')
-        fl.addWidget(self.local_date)
-        fl.addWidget(self.local_map, 1)
-        ll.addLayout(fl)
-        ll.addWidget(caption('Recent replays on this PC (double-click to play)'))
+        fl1.addWidget(self.local_player, 1)
+        fl1.addWidget(self.local_map, 1)
+        ll.addLayout(fl1)
+        fl2 = QHBoxLayout()
+        fl2.setContentsMargins(0, 8, 0, 0)
+        fl2.setSpacing(10)
+        self.local_date = DateRange()
+        self.local_mode = QComboBox()
+        self.local_mode.addItems(LOCAL_MODES)
+        self.local_mode.setMinimumWidth(130)
+        self.local_result = QComboBox()
+        self.local_result.addItems(LOCAL_RESULTS)
+        self.local_result.setMinimumWidth(120)
+        fl2.addWidget(self.local_date)
+        fl2.addWidget(self.local_mode)
+        fl2.addWidget(self.local_result)
+        fl2.addStretch(1)
+        ll.addLayout(fl2)
+        self.local_caption = caption('Recent replays on this PC (double-click to play)')
+        ll.addWidget(self.local_caption)
         self.list = ReplayList(self, 'local')
         # Same columns as the online search; mode, result and duration come from the online database.
-        self.list.set_columns([('Date', 126, 'date'), ('Mode', 115, 'mode'), ('Map', 200, 'map'),
-                               ('Result', 112, 'result'), ('Duration', 64, 'dur')], 'map')
+        self.list.set_columns([('Date', 142, 'date'), ('Mode', 132, 'mode'), ('Map', 200, 'map'),
+                               ('Result', 112, 'result'), ('Duration', 80, 'dur')], 'map')
         ll.addWidget(card(self.list), 1)
         self.preview_local = MapPreview(self, True)
         self.split_local.addWidget(left)
@@ -1230,21 +1355,87 @@ class MainWindow(QMainWindow):
         self.cmb_map.lineEdit().returnPressed.connect(lambda: self.search(False))
         self.cmb_map.currentTextChanged.connect(lambda _t: self.update_pos_combo())
         self.local_date.changed.connect(lambda: self.apply_filter(self.list))
+        self.local_mode.currentTextChanged.connect(lambda *_: self.apply_filter(self.list))
+        self.local_result.currentTextChanged.connect(lambda *_: self.apply_filter(self.list))
+        self.local_player.textChanged.connect(lambda *_: self.apply_filter(self.list))
         self.local_map.textChanged.connect(lambda *_: self.apply_filter(self.list))
         self.online_date.changed.connect(lambda: self.apply_filter(self.results))
 
-    def apply_filter(self, lv):
-        """Date range / map filter: hides the rows that do not match."""
+    def _local_row_result(self, tag):
+        """Return 'won', 'lost', 'unknown', 'not_played', or None (still loading) for a My Replays row."""
+        teams = getattr(tag, 'teams', None) if tag else None
+        if not teams:
+            return None
+        found = [(ti, pl) for ti, team in enumerate(teams) for pl in team if self.is_me(pl['name'])]
+        if not found:
+            return 'not_played'
+        mi = found[0][0]
+        if any(ti != mi for ti, _pl in found):
+            return 'unknown'
+        won = getattr(tag, 'won', None) or []
+        if True in won and mi < len(won):
+            return 'won' if won[mi] else 'lost'
+        return 'unknown'
+
+    def _matches_row(self, lv, it):
         if lv is self.list:
-            rng, mp = self.local_date, self.local_map.text().strip().lower()
+            rng = self.local_date
+            mp = self.local_map.text().strip().lower()
+            md = self.local_mode.currentText()
+            res_f = self.local_result.currentText()
+            pl_terms = [s.strip().lower() for s in self.local_player.text().split(',') if s.strip()]
         else:
-            rng, mp = self.online_date, ''
+            rng, mp, md, res_f, pl_terms = self.online_date, '', 'All modes', 'All results', []
+        tag = it.data(0, ROLE)
+        raw_date = getattr(tag, 'date', None) if tag else None
+        date_val = raw_date if raw_date is not None else it.text(0)
+        if not rng.matches(date_val):
+            return False
+        if mp and mp not in it.text(lv.col('map')).lower():
+            return False
+        if lv is self.list:
+            if not matches_local_mode(it.text(lv.col('mode')), md, getattr(tag, 'is_local_only', False)):
+                return False
+            if pl_terms:
+                teams = getattr(tag, 'teams', None) if tag else None
+                if not teams:
+                    return False
+                names = [pl['name'].lower() for team in teams for pl in team if pl.get('name')]
+                if not all(any(term in nm for nm in names) for term in pl_terms):
+                    return False
+            if res_f != 'All results':
+                r = self._local_row_result(tag)
+                if res_f == 'Won' and r != 'won':
+                    return False
+                if res_f == 'Lost' and r != 'lost':
+                    return False
+                if res_f == 'Played' and r not in ('won', 'lost', 'unknown'):
+                    return False
+                if res_f == 'Not played' and r != 'not_played':
+                    return False
+        return True
+
+    def _update_local_caption(self):
+        total = self.list.topLevelItemCount()
+        if not total:
+            self.local_caption.setText('Recent replays on this PC (double-click to play)')
+            return
+        shown = sum(1 for it in self.list.items() if not it.isHidden())
+        if shown != total:
+            self.local_caption.setText(f'Recent replays on this PC — {shown} of {total} shown (double-click to play)')
+        else:
+            self.local_caption.setText('Recent replays on this PC (double-click to play)')
+
+    def apply_filter(self, lv):
+        """Date range / mode / result / player / map filter: hides the rows that do not match."""
         shown = 0
         for it in lv.items():
-            ok = rng.matches(it.text(0)) and (not mp or mp in it.text(lv.col('map')).lower())
+            ok = self._matches_row(lv, it)
             it.setHidden(not ok)
             shown += ok
-        if lv is self.results and self.results.topLevelItemCount():
+        if lv is self.list:
+            self._update_local_caption()
+        elif lv is self.results and self.results.topLevelItemCount():
             extra = f'{shown} of ' if shown != self.results.topLevelItemCount() else ''
             self.results_caption.setText(f'{extra}{self.results.topLevelItemCount()} results{self.result_note} '
                                          '(double-click: download and play)')
@@ -1314,19 +1505,28 @@ class MainWindow(QMainWindow):
                          else 'Searching…')
         if text is None:
             text = extra.pop(0) if extra else 'Ready.'
-        self.status.setText(text)
-        self.status.setProperty('muted', not busy)
-        self.status.style().unpolish(self.status)
-        self.status.style().polish(self.status)
-        self.status_detail.setText('   ·   '.join(details + extra))
+        if self.status.text() != text:
+            self.status.setText(text)
+        muted = not busy
+        if self.status.property('muted') != muted:
+            self.status.setProperty('muted', muted)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+        detail_text = '   ·   '.join(details + extra)
+        if self.status_detail.text() != detail_text:
+            self.status_detail.setText(detail_text)
         if busy:
             if pct is None:
-                self.status_bar.setRange(0, 0)      # no percentage known: moving bar
+                if self.status_bar.maximum() != 0:
+                    self.status_bar.setRange(0, 0)      # no percentage known: moving bar
             else:
-                self.status_bar.setRange(0, 100)
-                self.status_bar.setValue(pct)
-            self.status_bar.show()
-        else:
+                if self.status_bar.maximum() != 100:
+                    self.status_bar.setRange(0, 100)
+                if self.status_bar.value() != pct:
+                    self.status_bar.setValue(pct)
+            if not self.status_bar.isVisible():
+                self.status_bar.show()
+        elif self.status_bar.isVisible():
             self.status_bar.hide()
         self.taskbar.set(pct if busy else -1)
 
@@ -1469,6 +1669,8 @@ class MainWindow(QMainWindow):
         if self.maps_future and self.maps_future.done():
             try:
                 self.set_map_positions(self.maps_future.result())
+                if self.online_ready and not self.map_names:
+                    self._load_map_names()
             except Exception:
                 pass
             self.maps_future = None
@@ -1478,6 +1680,40 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self.users_future = None
+        if self.header_pending:
+            for path, f in list(self.header_pending.items()):
+                if not f.done():
+                    continue
+                self.header_pending.pop(path, None)
+                try:
+                    gid, sec = f.result()
+                except Exception:
+                    gid, sec = None, 0
+                self._finish_header(path, gid, sec)
+        if self.local_parse_pending:
+            parsed_any = False
+            for path, f in list(self.local_parse_pending.items()):
+                if not f.done():
+                    continue
+                self.local_parse_pending.pop(path, None)
+                parsed_any = True
+                try:
+                    d = f.result()
+                except Exception:
+                    d = None
+                key = 'local:' + path
+                if d:
+                    core.save_local_detail(os.path.basename(path), d)
+                    self.detail_cache[key] = d
+                    if self.preview_local.key == key:
+                        self.request_map_image(d)
+                    self.update_local_item(path)
+                    self._refresh_player_choices()
+                else:
+                    self.detail_cache[key] = False
+                    self.update_local_item(path)
+            if parsed_any:
+                self.preview_local.update()
         if not self.pending:
             return
         changed = False
@@ -1516,13 +1752,27 @@ class MainWindow(QMainWindow):
                     if self.detail_tries[gid] < 8:
                         self.detail_queue.append(gid)
                         continue
-                self.detail_cache[key] = d
-                if d:
-                    self.request_map_image(d)
-                if d and key.startswith('online:'):
-                    self.update_result_item(key[7:])
                 if key.startswith('local:'):
-                    self.update_local_item(key[6:])
+                    path = key[6:]
+                    gid, sec = self.header_cache.get(path, (None, 0))
+                    if d:
+                        self.detail_cache[key] = d
+                        self.request_map_image(d)
+                        m = re.search(r'/replays/([0-9a-f]{32})$', p['url'])
+                        self._record_local_cache(path, gid or (m.group(1) if m else None), sec, 'ok')
+                        self._refresh_player_choices()
+                        self.update_local_item(path)
+                    else:
+                        if getattr(exc, 'code', None) == 404:
+                            self._record_local_cache(path, gid, sec, 'not_found')
+                        # Offline / unlisted replay: extract map, teams, start positions and winner locally.
+                        self.start_local_parse(path)
+                else:
+                    self.detail_cache[key] = d
+                    if d:
+                        self.request_map_image(d)
+                    if d and key.startswith('online:'):
+                        self.update_result_item(key[7:])
             else:
                 img = False
                 if exc is None:
@@ -1544,6 +1794,13 @@ class MainWindow(QMainWindow):
     def tick_details(self):
         self.update_detail_queue()
         self.update_local_queue()
+        while self.local_parse_queue and len(self.local_parse_pending) < 4:
+            self.start_local_parse(self.local_parse_queue.popleft())
+        self._save_local_cache()
+
+    def closeEvent(self, e):
+        self._save_local_cache(force=True)
+        super().closeEvent(e)
 
     def detail_downloads(self):
         return sum(1 for p in self.pending if p['kind'] == 'detail')
@@ -1563,6 +1820,85 @@ class MainWindow(QMainWindow):
     def is_me(self, name):
         return bool(name) and name.lower() in self.my_names
 
+    def set_my_name(self, name):
+        name = (name or '').strip()
+        if name == self.my_name_selected:
+            return
+        self.my_name_selected = name
+        core.save_my_name(name)
+        self.my_names.clear()
+        self.my_ids.clear()
+        if name:
+            self.my_names.add(name.lower())
+            local_details = [v for k, v in self.detail_cache.items() if k.startswith('local:') and v]
+            for d in local_details:
+                self.add_my_aliases(d)
+            for d in local_details:
+                self.add_my_aliases(d)
+        if self.cmb_me.currentText().strip() != name:
+            self.cmb_me.blockSignals(True)
+            self.cmb_me.setEditText(name)
+            self.cmb_me.blockSignals(False)
+        self.apply_filter(self.list)
+        self.list.viewport().update()
+        self.preview_local.update()
+
+    def _refresh_player_choices(self):
+        if self.cmb_me.view().isVisible() or self.cmb_me.lineEdit().hasFocus():
+            return
+        counts = Counter()
+        display = {}
+        for k, d in self.detail_cache.items():
+            if not k.startswith('local:') or not d:
+                continue
+            for t in d.get('AllyTeams') or []:
+                for p in core.players_of(t):
+                    nm = (p.get('name') or '').strip()
+                    if nm:
+                        low = nm.lower()
+                        counts[low] += 1
+                        display[low] = nm
+        choices = [display[low] for low, _cnt in counts.most_common(80)]
+        if self.my_name_selected and self.my_name_selected.lower() not in counts:
+            choices.insert(0, self.my_name_selected)
+        if choices == self._player_choices:
+            return
+        self._player_choices = choices
+        cur = self.cmb_me.currentText()
+        self.cmb_me.blockSignals(True)
+        self.cmb_me.clear()
+        self.cmb_me.addItems(choices)
+        self.cmb_me.setEditText(cur)
+        comp = QCompleter(choices, self.cmb_me)
+        comp.setCaseSensitivity(Qt.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchContains)
+        self.cmb_me.setCompleter(comp)
+        self.cmb_me.blockSignals(False)
+
+    def _record_local_cache(self, path, gid, sec, status):
+        st = self._file_stats.get(path)
+        if st is None:
+            try:
+                sr = os.stat(path)
+                st = (sr.st_size, int(sr.st_mtime))
+                self._file_stats[path] = st
+            except OSError:
+                return
+        self.local_cache[os.path.basename(path)] = {
+            'size': st[0], 'mtime': st[1], 'gid': gid, 'sec': sec,
+            'status': status, 'checked_at': int(time.time()),
+        }
+        self._local_cache_dirty = True
+
+    def _save_local_cache(self, force=False):
+        if not self._local_cache_dirty:
+            return
+        if not force and time.monotonic() - self._local_cache_last_save < 2.0:
+            return
+        core.save_local_cache(self.local_cache)
+        self._local_cache_dirty = False
+        self._local_cache_last_save = time.monotonic()
+
     def add_my_aliases(self, d):
         """Old names of yours (after a rename) are linked through the account ID."""
         players = [p for t in d.get('AllyTeams') or [] for p in core.players_of(t) if p.get('userId') and p.get('name')]
@@ -1573,32 +1909,92 @@ class MainWindow(QMainWindow):
             if p['userId'] in self.my_ids:
                 self.my_names.add(p['name'].lower())
 
+    def start_local_parse(self, path):
+        key = 'local:' + path
+        if self.detail_cache.get(key):
+            return
+        fname = os.path.basename(path)
+        d = core.load_local_detail(fname)
+        if d:
+            core.enrich_map_info(d.get('Map'), self.map_pos)
+            self.detail_cache[key] = d
+            if self.preview_local.key == key:
+                self.request_map_image(d)
+                self.preview_local.update()
+            self.update_local_item(path)
+            self._refresh_player_choices()
+            return
+        if path not in self.local_parse_pending:
+            self.local_parse_pending[path] = POOL.submit(core.parse_local_replay, path, dict(self.map_pos))
+
     def load_list(self):
         selected = {it.data(0, ROLE).path for it in self.list.selectedItems()}
         self.list.clear()
         self.local_queue.clear()
+        self.local_parse_queue.clear()
+        entries = []
         try:
-            files = [os.path.join(Paths.demos, f) for f in os.listdir(Paths.demos) if f.lower().endswith('.sdfz')]
+            with os.scandir(Paths.demos) as it_dir:
+                for de in it_dir:
+                    if not de.name.lower().endswith('.sdfz'):
+                        continue
+                    try:
+                        sr = de.stat()
+                        st = (sr.st_size, int(sr.st_mtime))
+                    except OSError:
+                        continue
+                    self._file_stats[de.path] = st
+                    entries.append((core.replay_file_info(de.path), de.path, de.name, st))
         except OSError:
-            files = []
-        files.sort(key=lambda f: os.path.basename(f), reverse=True)
-        for path in files[:150]:
-            date, mapname, ver = core.replay_file_info(path)
-            it = QTreeWidgetItem([date, '', mapname, '', ''])
-            it.setData(0, ROLE, types.SimpleNamespace(path=path, date=date, teams=None, won=[], preset=None))
+            entries = []
+        entries.sort(key=lambda r: r[0][0], reverse=True)
+        now = time.time()
+        for (date, mapname, ver), path, fname, (size, mtime) in entries[:150]:
+            it = ReplayItem([core.fmt_human_date(date), '', mapname, '', ''])
+            it.setData(0, ROLE, types.SimpleNamespace(path=path, date=date, teams=None, won=[], preset=None,
+                                                      is_local_only=False))
             for c in range(5):
-                it.setToolTip(c, f'Engine {ver}')
+                it.setToolTip(c, f'Engine {ver}' if ver else '')
             self.list.addTopLevelItem(it)
             if path in selected:
                 it.setSelected(True)
             key = 'local:' + path
             d = self.detail_cache.get(key)
+            need_local_parse = False
+            if d is None:
+                ce = self.local_cache.get(fname)
+                if ce and ce.get('size') == size and ce.get('mtime') == mtime:
+                    gid, sec = ce.get('gid'), ce.get('sec') or 0
+                    self.header_cache[path] = (gid, sec)
+                    status = ce.get('status')
+                    if status == 'ok' and gid:
+                        d = self.disk_detail(gid)
+                        if d:
+                            self.detail_cache[key] = d
+                    elif status == 'no_gid' or (
+                        status == 'not_found'
+                        and ((ce.get('checked_at') or 0) >= mtime + 3600 or now - (ce.get('checked_at') or 0) < 600)
+                    ):
+                        ld = core.load_local_detail(fname)
+                        if ld:
+                            core.enrich_map_info(ld.get('Map'), self.map_pos)
+                            d = self.detail_cache[key] = ld
+                        else:
+                            need_local_parse = True
             if d:
                 self.set_local_item(it, d)
-            elif d is None:
+            elif d is False:
+                it.setText(1, 'not online')
+                sec = self.header_cache.get(path, (None, 0))[1]
+                if sec > 0:
+                    it.setText(4, core.fmt_duration(sec))
+            elif need_local_parse:
+                self.local_parse_queue.append(path)
+            else:
                 self.local_queue.append(path)
         self.list.sort_by_date()
         self.apply_filter(self.list)
+        self._refresh_player_choices()
 
     def set_local_item(self, it, d):
         it.setText(1, core.mode_label(d))
@@ -1611,6 +2007,7 @@ class MainWindow(QMainWindow):
         t.teams = core.team_data(d)
         t.preset = d.get('preset')
         t.won = core.won_list(d)
+        t.is_local_only = bool(d.get('_local'))
         if self.my_names:
             self.add_my_aliases(d)
 
@@ -1623,13 +2020,41 @@ class MainWindow(QMainWindow):
                 self.set_local_item(it, d)
             elif d is False:
                 it.setText(1, 'not online')     # offline/bot game, or not uploaded yet
-                sec = core.replay_length_seconds(path)
+                sec = self.header_cache.get(path, (None, 0))[1]
                 if sec > 0:
                     it.setText(4, core.fmt_duration(sec))
+            it.setHidden(not self._matches_row(self.list, it))
+        self._update_local_caption()
         self.list.viewport().update()
 
+    def _finish_header(self, path, gid, sec):
+        self.header_cache[path] = (gid, sec)
+        key = 'local:' + path
+        if self.detail_cache.get(key) is not None:
+            self.update_local_item(path)
+        elif not gid:
+            self._record_local_cache(path, None, sec, 'no_gid')
+            self.start_local_parse(path)
+        else:
+            d = self.disk_detail(gid)
+            if d:
+                self._record_local_cache(path, gid, sec, 'ok')
+                self.detail_cache[key] = d
+                if self.preview_local.key == key:
+                    self.request_map_image(d)
+                self.update_local_item(path)
+                self._refresh_player_choices()
+            else:
+                self._record_local_cache(path, gid, sec, 'pending')
+                if self.detail_downloads() >= 2 and self.preview_local.key != key:
+                    self.local_queue.appendleft(path)
+                else:
+                    self.start_download('detail', key, f'{API}/replays/{gid}')
+        if self.preview_local.key == key:
+            self.preview_local.update()
+
     def update_local_queue(self):
-        # Details saved on disk are filled in right away; at most one download is started per call.
+        # Details saved on disk are filled in right away; file headers are read in the background.
         t0 = time.monotonic()
         while self.local_queue and time.monotonic() - t0 < 0.15:
             if self.detail_downloads() >= 2:
@@ -1639,15 +2064,26 @@ class MainWindow(QMainWindow):
             if self.detail_cache.get(key) is not None:
                 self.update_local_item(path)
                 continue
-            gid = core.replay_game_id(path)
+            hdr = self.header_cache.get(path)
+            if hdr is None:
+                if path in self.header_pending:
+                    continue
+                if len(self.header_pending) >= 4:
+                    self.local_queue.appendleft(path)
+                    return
+                self.header_pending[path] = POOL.submit(core.replay_header_info, path)
+                continue
+            gid, sec = hdr
             if not gid:
-                self.detail_cache[key] = False
-                self.update_local_item(path)
+                self._record_local_cache(path, None, sec, 'no_gid')
+                self.start_local_parse(path)
                 continue
             d = self.disk_detail(gid)
             if d:
+                self._record_local_cache(path, gid, sec, 'ok')
                 self.detail_cache[key] = d
                 self.update_local_item(path)
+                self._refresh_player_choices()
                 continue
             self.start_download('detail', key, f'{API}/replays/{gid}')
             return
@@ -1663,23 +2099,40 @@ class MainWindow(QMainWindow):
         key = 'local:' + path
         url = None
         if key not in self.detail_cache:
-            gid = core.replay_game_id(path)
-            url = f'{API}/replays/{gid}' if gid else None
+            if path in self.local_parse_pending:
+                self.preview_local.set_key(key, None, pending=True)
+                return
+            hdr = self.header_cache.get(path)
+            if hdr is None:
+                if path not in self.header_pending:
+                    self.header_pending[path] = POOL.submit(core.replay_header_info, path)
+                self.preview_local.set_key(key, None, pending=True)
+                return
+            gid = hdr[0]
+            if gid:
+                d = self.disk_detail(gid)
+                if d:
+                    self.detail_cache[key] = d
+                    self.update_local_item(path)
+                else:
+                    # Check if already known not_found -> parse locally right away instead of polling 404 again
+                    ce = self.local_cache.get(os.path.basename(path))
+                    if ce and ce.get('status') == 'not_found':
+                        self.start_local_parse(path)
+                        if key not in self.detail_cache:
+                            self.preview_local.set_key(key, None, pending=True)
+                            return
+                    else:
+                        url = f'{API}/replays/{gid}'
+            else:
+                self.start_local_parse(path)
+                if key not in self.detail_cache:
+                    self.preview_local.set_key(key, None, pending=True)
+                    return
         self.preview_local.set_key(key, url)
 
     # ---------------------------------------------------------------- Search Online
-    def init_online(self):
-        if self.online_ready:
-            return
-        self.online_ready = True
-
-        def fresh(f, days):
-            return os.path.isfile(f) and time.time() - os.path.getmtime(f) < days * 86400
-        if not fresh(core.MAPS_CACHE, 3) and not self.maps_future:
-            try:
-                self.set_map_positions(core.fetch_maps())
-            except Exception:
-                pass
+    def _load_map_names(self):
         if os.path.isfile(core.MAPS_CACHE):
             with open(core.MAPS_CACHE, encoding='utf-8-sig') as fh:
                 self.map_names = [l.strip() for l in fh if l.strip()]
@@ -1691,6 +2144,17 @@ class MainWindow(QMainWindow):
             comp.setCaseSensitivity(Qt.CaseInsensitive)
             comp.setFilterMode(Qt.MatchContains)
             self.cmb_map.setCompleter(comp)
+
+    def init_online(self):
+        if self.online_ready:
+            return
+        self.online_ready = True
+
+        def fresh(f, days):
+            return os.path.isfile(f) and time.time() - os.path.getmtime(f) < days * 86400
+        if not fresh(core.MAPS_CACHE, 3) and not self.maps_future:
+            self.maps_future = POOL.submit(core.fetch_maps)
+        self._load_map_names()
         if not self.icons:
             self.icons = {k: QPixmap(v) for k, v in core.extract_faction_icons().items()}
         # Players (large list): cached, refreshed in the background once a week
@@ -1721,6 +2185,11 @@ class MainWindow(QMainWindow):
     def set_map_positions(self, pos):
         self.map_pos = pos
         self.spot_cache.clear()
+        for k, d in self.detail_cache.items():
+            if k.startswith('local:') and isinstance(d, dict) and d.get('_local'):
+                core.enrich_map_info(d.get('Map'), pos)
+                if self.preview_local.key == k:
+                    self.request_map_image(d)
         self.update_pos_combo()
         self.preview_local.update()
         self.preview_online.update()
@@ -1794,11 +2263,11 @@ class MainWindow(QMainWindow):
             n = self.searched_count
             rw = 112 + (30 + 70 * (min(4, n) - 1) if n > 1 else 0)
             # Team mates and opponents are listed under the map, so the list only shows the result.
-            self.results.set_columns([('Date', 126, 'date'), ('Mode', 115, 'mode'), ('Map', 140, 'map'),
-                                      ('Result', rw, 'result'), ('Duration', 64, 'dur')], 'map')
+            self.results.set_columns([('Date', 142, 'date'), ('Mode', 132, 'mode'), ('Map', 140, 'map'),
+                                      ('Result', rw, 'result'), ('Duration', 80, 'dur')], 'map')
         else:
-            self.results.set_columns([('Date', 130, 'date'), ('Mode', 90, 'mode'), ('Map', 160, 'map'),
-                                      ('Players (OS)', 520, 'players'), ('Duration', 70, 'dur')], 'players')
+            self.results.set_columns([('Date', 142, 'date'), ('Mode', 112, 'mode'), ('Map', 160, 'map'),
+                                      ('Players (OS)', 520, 'players'), ('Duration', 80, 'dur')], 'players')
 
     def build_query(self):
         q = []
@@ -1878,9 +2347,9 @@ class MainWindow(QMainWindow):
             start = core.fmt_start(d.get('startTime'))
             dur = core.fmt_duration(d['durationMs'] / 1000) if d.get('durationMs') else ''
             mp = (d.get('Map') or {}).get('scriptName') or ''
-            it = QTreeWidgetItem([start, '', mp] + [''] * (ncols - 4) + [dur])
-            it.setData(0, ROLE, types.SimpleNamespace(id=d['id'], label=f'{mp}, {start}', teams=None, won=[],
-                                                      preset=d.get('preset')))
+            it = ReplayItem([core.fmt_human_date(start), '', mp] + [''] * (ncols - 4) + [dur])
+            it.setData(0, ROLE, types.SimpleNamespace(id=d['id'], date=start, label=f'{mp}, {start}', teams=None,
+                                                      won=[], preset=d.get('preset')))
             self.set_result_item(it, full or d, bool(full))
             if full:
                 self.detail_cache['online:' + d['id']] = full
@@ -1964,6 +2433,7 @@ class MainWindow(QMainWindow):
             m.addAction(f'Find replays of {name} together with {cur}').triggered.connect(
                 lambda: self.find_player(name, True))
         m.addSeparator()
+        m.addAction(f'Set {name} as my player name').triggered.connect(lambda: self.set_my_name(name))
         m.addAction('Copy name').triggered.connect(lambda: QGuiApplication.clipboard().setText(name))
         m.exec(widget.mapToGlobal(pos))
 

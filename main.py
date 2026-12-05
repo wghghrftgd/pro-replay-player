@@ -73,6 +73,11 @@ def main():
                   f'Game:    {game}\nMap:     {mapname}')
         return 0
 
+    if not core.IS_WIN:
+        if not os.environ.get('QT_QPA_PLATFORM') and os.environ.get('DISPLAY'):
+            os.environ['QT_QPA_PLATFORM'] = 'xcb'
+        os.environ.setdefault('QT_WAYLAND_DISABLED_INTERFACES', 'xdg_session_manager_v1')
+
     import play
     play.repair_replay_buttons(only_if_orphaned=True)   # in case a replay of version <= 1.2 was killed
     import gui
