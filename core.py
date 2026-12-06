@@ -1124,7 +1124,7 @@ def _real_starts(subs, clicks, W, H):
 # The replay server keeps only the last start position each player clicked, also when BAR refused it.
 # Every click is in the replay file, right at its start: so the first few hundred KB of it are read
 # (not the whole file) to find the last click inside the box, where the player really started.
-REAL_STARTS_VERSION = 3     # raise when fetch_real_starts changes, so games are read again
+REAL_STARTS_VERSION = 4     # raise when fetch_real_starts changes, so games are read again
 
 
 def needs_real_starts(detail):
@@ -1152,8 +1152,11 @@ def fetch_real_starts(detail, limit=4 << 20):
         with urllib.request.urlopen(req, timeout=30) as r:
             while read < limit:
                 chunk = r.read(32768)
-                if not chunk:
-                    break
+                if not chunk:       # whole file read: a game stopped before it started
+                    if subs is None:
+                        return None
+                    starts, moved = _real_starts(subs, clicks, W, H)
+                    return {'starts': starts, 'boxes': moved}
                 read += len(chunk)
                 raw += dec.decompress(chunk)
                 if subs is None:

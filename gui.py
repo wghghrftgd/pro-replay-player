@@ -881,8 +881,11 @@ class MapPreview(QWidget):
         # if every spot would overlap another name or dot it is left out (hover the dot or row to see it).
         taken = [QRectF(q['x'] - 10, q['y'] - 10, 20, 20) for q in dots]
         for q in sorted(dots, key=lambda q: -q['rank']):
-            for cx, cy in ((q['x'] + 12, q['y'] - 8), (q['x'] - 12 - q['w'], q['y'] - 8),
-                           (q['x'] - q['w'] / 2, q['y'] - 25), (q['x'] - q['w'] / 2, q['y'] + 8)):
+            spots = [(q['x'] + 12, q['y'] - 8), (q['x'] - 12 - q['w'], q['y'] - 8),
+                     (q['x'] - q['w'] / 2, q['y'] - 25), (q['x'] - q['w'] / 2, q['y'] + 8)]
+            # dots at the map's edge: the same places, pushed back onto the map
+            spots += [(min(max(cx, fx), fx + fw - q['w']), min(max(cy, fy), fy + fh - 16)) for cx, cy in spots]
+            for cx, cy in spots:
                 r = QRectF(cx, cy, q['w'], 16)
                 if r.left() < fx - 2 or r.right() > fx + fw + 2 or r.top() < fy - 2 or r.bottom() > fy + fh + 2:
                     continue
