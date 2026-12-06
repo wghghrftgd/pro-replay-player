@@ -857,9 +857,9 @@ class MapPreview(QWidget):
             for t in all_teams:
                 team_no = ally.index(t) if t in ally else -1
                 for pl in core.players_of(t) + core.ais_of(t):
-                    sp = pl.get('startPos')
+                    sp = core.start_pos(pl, t, mp)
                     if not sp:
-                        continue
+                        continue        # unknown (did not place, or BAR refused the place: see start_pos)
                     name = core.player_key(pl)
                     ic = app.icons.get((pl.get('faction') or '').lower())
                     rgb = pl.get('rgbColor')

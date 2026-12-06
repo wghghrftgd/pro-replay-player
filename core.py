@@ -43,7 +43,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 3      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 4      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -560,10 +560,26 @@ def replay_spots(detail, map_pos=None):
     players = {}
     for t in detail.get('AllyTeams') or []:
         for pl in players_of(t) + ais_of(t):
-            sp = pl.get('startPos')
-            if sp and sp.get('x') is not None and sp.get('z') is not None:
+            sp = start_pos(pl, t, detail.get('Map'))
+            if sp:
                 players[player_key(pl)] = (sp['x'], sp['z'])
     return assign_positions(players, spots[0]), spots[0], spots[1]
+
+
+def start_pos(pl, team, mp):
+    """Where a player started, or None if unknown. The replay keeps the last place a player clicked,
+    even when BAR refused it (outside the team's start box). Such players are placed by the game itself
+    at the start, somewhere in their box, and that place is not in the replay."""
+    sp = pl.get('startPos')
+    if not sp or not isinstance(sp.get('x'), (int, float)) or not isinstance(sp.get('z'), (int, float)):
+        return None
+    box = (team or {}).get('startBox') or {}
+    W, H = ((mp or {}).get('width') or 0) * 512, ((mp or {}).get('height') or 0) * 512
+    if W > 0 and H > 0 and all(isinstance(box.get(k), (int, float)) for k in ('left', 'top', 'right', 'bottom')):
+        if box['left'] < box['right'] and box['top'] < box['bottom'] and not (
+                box['left'] * W + 1 < sp['x'] < box['right'] * W - 1 and box['top'] * H + 1 < sp['z'] < box['bottom'] * H - 1):
+            return None
+    return sp
 
 
 # ---------------------------------------------------------------- BAR's own start positions
@@ -868,6 +884,28 @@ def parse_local_replay(path, map_pos=None):
     # players during the start countdown, so read on until NETMSG_STARTPLAYING (id=4) with countdown 0.
     # Recordings of games that were left early have no game time in the header: then the length of
     # the recording (from the real start to the last packet) is used, so the whole stream is read.
+    # BAR refuses a start position outside the team's start box, but the packet is recorded anyway:
+    # the last one inside the box is where the player really started.
+    mp = {'scriptName': top.get('mapname') or ''}
+    enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
+    W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
+    team_box = {}
+    for sec, kv in subs.items():
+        m = re.fullmatch(r'team(\d+)', sec)
+        if m:
+            b = subs.get('allyteam' + (kv.get('allyteam') or '').strip()) or {}
+            try:
+                team_box[int(m.group(1))] = tuple(float(b[k]) for k in
+                                                  ('startrectleft', 'startrecttop', 'startrectright', 'startrectbottom'))
+            except (KeyError, ValueError):
+                pass
+
+    def in_box(tnum, x, z):
+        b = team_box.get(tnum)
+        if not b or W <= 0 or H <= 0 or b[0] >= b[2] or b[1] >= b[3]:
+            return True
+        return b[0] * W + 1 < x < b[2] * W - 1 and b[1] * H + 1 < z < b[3] * H - 1
+
     start_pos = {}
     stream_sz = demo_sz if demo_sz > 0 else len(raw) - hdr_size - script_sz
     started_at = last_t = None
@@ -884,7 +922,7 @@ def parse_local_replay(path, map_pos=None):
                 mid = raw[pos]
                 if mid == 36 and plen >= 16:
                     _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
-                    if x != 0 or z != 0:
+                    if (x != 0 or z != 0) and in_box(tnum, x, z):
                         start_pos[tnum] = {'x': round(x), 'z': round(z)}
                 elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
                     started_at = t
@@ -1005,9 +1043,6 @@ def parse_local_replay(path, map_pos=None):
         preset = 'ffa'
     else:
         preset = 'team'
-
-    mp = {'scriptName': top.get('mapname') or ''}
-    enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
 
     return {
         '_local': True,
