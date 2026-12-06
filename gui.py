@@ -1099,7 +1099,7 @@ class MainWindow(QMainWindow):
         self.map_pos = core.load_map_positions()    # map file name -> numbered start positions
         self.spot_cache = {}
         self.maps_future = None if core.file_fresh(core.MAP_POS_CACHE, 3) else POOL.submit(core.fetch_maps)
-        self.spots_future = POOL.submit(core.load_start_points)    # where players really start, per map
+        self.spots_future = POOL.submit(core.load_map_meta)        # BAR's start position lists, per map
         self.search_cancel = None
         self.searched_once = False
         self.online_ready = False
@@ -1274,7 +1274,8 @@ class MainWindow(QMainWindow):
         self.cmb_pos.addItem('Any position')
         self.cmb_pos.setEnabled(False)
         self.cmb_pos.setToolTip('Only games where a searched player started on this numbered position\n'
-                                '(both sides of the map have the same numbers). Choose a map first.')
+                                '(numbered per team, as BAR shows them in the game). Choose a map first.\n'
+                                'Greyed out for maps without BAR start positions.')
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItems(list(MODES))
         self.btn_search = button('Search', 120, accent=True)
@@ -1744,7 +1745,7 @@ class MainWindow(QMainWindow):
                             os.makedirs(core.DETAIL_CACHE_DIR, exist_ok=True)
                             with open(os.path.join(core.DETAIL_CACHE_DIR, m.group(1) + '.json'), 'wb') as fh:
                                 fh.write(raw)
-                            core.record_starts(m.group(1), d)
+                            core.record_meta(d)
                     except (ValueError, OSError):
                         d = False
                 key = p['key']
@@ -1810,7 +1811,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._save_local_cache(force=True)
-        core.save_start_points()
+        core.save_map_meta()
         super().closeEvent(e)
 
     def detail_downloads(self):
@@ -2351,8 +2352,8 @@ class MainWindow(QMainWindow):
     def finish_search(self):
         f = self.search_future
         self.search_future = None
-        self.spot_cache.clear()             # spots may have been learned from the games just loaded
-        core.save_start_points()
+        core.save_map_meta()
+        self.update_pos_combo()             # the games just loaded may have brought the map's list
         try:
             data, full_page, page, details = f.result()
         except Exception as ex:
@@ -2582,7 +2583,7 @@ def _load_details(ids, cached, progress=None, retry=False, cancel=None):
                 fh.write(raw)
         except OSError:
             pass
-        core.record_starts(gid, d)
+        core.record_meta(d)
         return d
     failed = []
     if missing:

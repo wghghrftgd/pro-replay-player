@@ -13,8 +13,8 @@ A replay browser and player for [Beyond All Reason](https://www.beyondallreason.
 - **Search Online** – find replays on the BAR replay server by player (several at once), map, mode and date,
   then download and play them with one click. With a map chosen you can also search for games where
   the player started on a certain position.
-- **Map preview** – map picture with everyone's start position, teams and OS. Maps with fixed start spots
-  show them numbered (opposite spots share a number), with each player's spot in the team list.
+- **Map preview** – map picture with everyone's start position, teams and OS. Where BAR suggests start
+  positions, they are numbered per team as in the game, with each player's position in the team list.
 - **Plays any replay** – the right engine, map and game version are downloaded automatically
   (with a progress bar, also in the Windows taskbar).
 - **Seek in replays** – an in-game timeline-widget to jump forward to any point of the replay.

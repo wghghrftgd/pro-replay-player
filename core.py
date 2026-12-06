@@ -485,36 +485,6 @@ def fmt_human_date(ymd_hm):
 
 
 # ---------------------------------------------------------------- numbered start positions
-def _mirror_points(p, W, H):
-    """Where position p lands under the usual map symmetries (point, left/right, top/bottom, diagonals)."""
-    pts = [(W - p['x'], H - p['z']), (W - p['x'], p['z']), (p['x'], H - p['z'])]
-    if abs(W - H) < 1:
-        pts += [(p['z'], p['x']), (W - p['z'], H - p['x'])]
-    return pts
-
-
-def _is_mirror(a, b, W, H, tol):
-    return any(abs(x - b['x']) < tol and abs(z - b['z']) < tol for x, z in _mirror_points(a, W, H))
-
-
-def position_numbers(positions, W, H):
-    """Numbers for a map's start positions (W, H in game units = map size * 512).
-    Opposite spots of a two-sided map get the same number, like the numbers painted on many maps:
-    positions listed as mirrored pairs (1/2, 3/4, ...) or as two mirrored halves.
-    Other maps (FFA, uneven) are simply numbered 1, 2, 3, ..."""
-    n = len(positions)
-    plain = list(range(1, n + 1))
-    if n < 2 or n % 2 or not (W > 0 and H > 0):
-        return plain
-    tol = max(W, H) * 0.06
-    if all(_is_mirror(positions[i], positions[i + 1], W, H, tol) for i in range(0, n, 2)):
-        return [i // 2 + 1 for i in range(n)]
-    h = n // 2
-    if all(_is_mirror(positions[i], positions[i + h], W, H, tol) for i in range(h)):
-        return [i % h + 1 for i in range(n)]
-    return plain
-
-
 def assign_positions(players, positions, max_dist=450):
     """players: {key: (x, z)}. Gives each player the start position they stand on (closest first,
     one player per position). Players who started freely away from every position get none.
@@ -576,62 +546,37 @@ def load_map_positions():
 
 
 def map_spots(map_pos, mp):
-    """(positions, numbers) of a replay's map (mp = the replay's 'Map'), or ([], []).
-    A map version the server doesn't list uses another version of the same map."""
-    e = map_pos.get(mp.get('fileName') or '')
-    if not e or not e['pos']:
-        base = map_base_name(mp.get('scriptName') or '')
-        e = next((v for v in map_pos.values() if v['pos'] and base and map_base_name(v['name']) == base), None)
-    meta = _map_meta_spots(mp.get('fileName') or '')
-    if meta:
-        return meta
-    if not e or not e['pos']:
-        return [], []
-    pos, W, H = e['pos'], e['w'], e['h']
-    if W > 0 and H > 0:     # some maps list a broken position outside the map
-        pos = [p for p in pos if 0 <= p['x'] <= W and 0 <= p['z'] <= H]
-    if len(pos) < 4:        # duel maps: two spots, numbers say nothing there
-        return [], []
-    nums = position_numbers(pos, W, H)
-    # The server's list is out of date for some maps: where players really start wins.
-    learned = learned_spots(mp.get('fileName') or '', pos, nums, W, H)
-    return learned if learned else (pos, nums)
+    """(positions, numbers) of a map (mp = a replay's 'Map') from BAR's own start position list, as last
+    seen in a game on it, or ([], []) if none was seen. (map_pos is not needed any more.)"""
+    return _map_meta_spots(mp.get('fileName') or '') or ([], [])
 
 
-def replay_spots(detail, map_pos):
-    """Who started on which numbered position: {player_key: index into positions}, positions, numbers."""
-    pos, nums = map_spots(map_pos, detail.get('Map') or {})
-    if not pos:
-        return {}, pos, nums
-    players, lobby = {}, 0
+def replay_spots(detail, map_pos=None):
+    """Who started on which numbered position: {player_key: index into positions}, positions, numbers.
+    Only from the start position list BAR used in this game; without one, nothing."""
+    spots = game_spots(detail)
+    if not spots:
+        return {}, [], []
+    players = {}
     for t in detail.get('AllyTeams') or []:
         for pl in players_of(t) + ais_of(t):
-            lobby += 1
             sp = pl.get('startPos')
             if sp and sp.get('x') is not None and sp.get('z') is not None:
                 players[player_key(pl)] = (sp['x'], sp['z'])
-    meta = game_spots(detail)
-    if meta:
-        return assign_positions(players, meta[0]), meta[0], meta[1]
-    got = assign_positions(players, pos)
-    if lobby <= SMALL_GAME < len(pos):
-        # A small lobby only uses some of the spots: show those, not the ones for 16 players.
-        keep = set(got.values()) | _small_game_spots((detail.get('Map') or {}).get('fileName') or '', pos)
-        if not _small_known(keep, got):
-            keep |= {i for i in range(len(pos)) if nums[i] in {nums[j] for j in got.values()}}
-        idx = sorted(keep)
-        new = {old: k for k, old in enumerate(idx)}
-        got = {k: new[i] for k, i in got.items()}
-        pos, nums = [pos[i] for i in idx], [nums[i] for i in idx]
-    return got, pos, nums
+    return assign_positions(players, spots[0]), spots[0], spots[1]
 
 
 # ---------------------------------------------------------------- BAR's own start positions
 # The lobby sends the start positions of the map to the game (option mapmetadata_startpos: zlib + base64
 # JSON). For each lobby size (teams x players per team) it lists, per team, the spots in order; the game
-# shows them numbered 1, 2, 3 ... per team. These are the numbers players know, so they are used first.
+# shows them numbered 1, 2, 3 ... per team. Only these are shown: where a game has no such list (older
+# games, or no list for that lobby size), there are no numbered positions.
 MAP_META_FILE = os.path.join(APP_DIR, 'map_startpos.json')
-_map_meta = {}              # map file name -> that option, last seen
+_OLD_START_POINTS = os.path.join(APP_DIR, 'start_points.json')     # from 1.5 (learned spots), not used now
+_meta_lock = threading.Lock()
+_map_meta = {}              # map file name -> that option, from the newest game seen on the map
+_map_meta_time = {}         # map file name -> start time of that game
+_meta_dirty = False
 _meta_cache = {}            # option -> decoded JSON (or None)
 
 
@@ -639,18 +584,19 @@ def _decode_meta(raw):
     if not raw:
         return None
     if raw not in _meta_cache:
+        data = None
         try:
             b = raw.replace('-', '+').replace('_', '/')
             data = json.loads(zlib.decompress(base64.b64decode(b + '=' * (-len(b) % 4))).decode('utf-8'))
-            ok = isinstance(data, dict) and isinstance(data.get('positions'), dict) and isinstance(data.get('team'), list)
         except (ValueError, zlib.error, UnicodeDecodeError):
-            ok = False
+            pass
+        ok = isinstance(data, dict) and isinstance(data.get('positions'), dict) and isinstance(data.get('team'), list)
         _meta_cache[raw] = data if ok else None
     return _meta_cache[raw]
 
 
 def _meta_config_spots(data, cfg):
-    """(positions, numbers) of one lobby-size entry of the option, or None."""
+    """(positions, numbers) of one lobby-size entry of the list, or None."""
     pos, nums = [], []
     try:
         for side in cfg['sides']:
@@ -668,8 +614,8 @@ def _meta_raw(detail):
 
 
 def game_spots(detail):
-    """The start positions BAR showed in this game (for its number of teams and players per team),
-    or None (older games, or no list for this lobby size)."""
+    """The start positions BAR showed in this game (the entry for its number of teams and players per
+    team), or None."""
     data = _decode_meta(_meta_raw(detail))
     if not data:
         return None
@@ -684,294 +630,98 @@ def game_spots(detail):
 
 
 def _map_meta_spots(fn):
-    """The map's start positions from BAR's list (biggest two-team lobby), if a game on it was seen."""
-    data = _decode_meta(_map_meta.get(fn))
+    """A map's positions from BAR's list (its biggest two-team entry), if a game on it was seen."""
+    with _meta_lock:
+        raw = _map_meta.get(fn)
+    data = _decode_meta(raw)
     if not data:
         return None
     cfgs = [c for c in data['team'] if isinstance(c, dict) and isinstance(c.get('playersPerTeam'), int)]
     cfgs.sort(key=lambda c: (c.get('teamCount') == 2, c['playersPerTeam']), reverse=True)
     for cfg in cfgs:
         r = _meta_config_spots(data, cfg)
-        if r and len(r[0]) >= 4:
+        if r:
             return r
     return None
 
 
-def _note_meta(detail):
-    """Remember the map's start position option (newest game wins). True if it changed."""
+def _note_meta(store, times, detail):
+    """Keep the map's list from the newest game. True if it changed."""
     fn = ((detail or {}).get('Map') or {}).get('fileName')
     raw = _meta_raw(detail)
-    if fn and raw and _map_meta.get(fn) != raw and _decode_meta(raw):
-        _map_meta[fn] = raw
+    t = str((detail or {}).get('startTime') or '')
+    if fn and raw and store.get(fn) != raw and t >= times.get(fn, '') and _decode_meta(raw):
+        store[fn] = raw
+        times[fn] = t
         return True
     return False
 
 
-SMALL_GAME = 8      # lobbies with up to this many players show only the spots such lobbies use
+def record_meta(detail):
+    """Remember the start position list of a game's map (called for every replay detail that is loaded)."""
+    global _meta_dirty
+    with _meta_lock:
+        if _note_meta(_map_meta, _map_meta_time, detail):
+            _meta_dirty = True
 
 
-def _small_game_spots(fn, pos):
-    """Spots (indices into pos) that remembered games with at most SMALL_GAME players on this map used."""
-    with _spot_lock:
-        games = [g for g in ((_spot_points or {}).get(fn) or {}).values() if 2 <= len(g) <= SMALL_GAME]
-    if len(games) < 2:
-        return set()
-    used = {}
-    for g in games:
-        for i in assign_positions({k: tuple(p) for k, p in enumerate(g)}, pos).values():
-            used[i] = used.get(i, 0) + 1
-    return {i for i, c in used.items() if c >= max(2, len(games) * 0.2)}
-
-
-def _small_known(keep, got):
-    """Whether the small-lobby spots were learned (more spots than the players stand on)."""
-    return len(keep) > len(set(got.values()))
-
-
-# ---------------------------------------------------------------- start spots learned from real games
-# The start positions the server lists for a map are taken from the map file, and for some maps they are
-# out of date (spots were moved in a later version). So the real start points of games seen before are
-# kept per map (from the replay details this app loads anyway), grouped into spots, and used instead.
-START_POINTS_FILE = os.path.join(APP_DIR, 'start_points.json')
-SPOT_RADIUS = 350           # players placed within this distance of each other stand on the same spot
-_spot_lock = threading.Lock()
-_spot_points = None         # {map file name: {game id: [[x, z], ...]}} once loaded
-_spot_dirty = False
-_learned = {}               # map file name -> (games used, result or None)
-
-
-def _starts_of(detail):
-    pts = []
-    for t in detail.get('AllyTeams') or []:
-        for pl in players_of(t) + ais_of(t):
-            sp = pl.get('startPos')
-            if sp and isinstance(sp.get('x'), (int, float)) and isinstance(sp.get('z'), (int, float)):
-                pts.append([round(sp['x']), round(sp['z'])])
-    return pts
-
-
-def _add_starts(store, gid, detail):
-    fn = ((detail or {}).get('Map') or {}).get('fileName')
-    if not fn or not gid:
-        return False
-    games = store.setdefault(fn, {})
-    if gid in games:
-        return False
-    pts = _starts_of(detail)
-    if not pts:
-        return False
-    games[gid] = pts
-    while len(games) > 400:                 # keep the newest games
-        games.pop(next(iter(games)))
-    return True
-
-
-def record_starts(gid, detail):
-    """Remember where the players of a game started (called for every replay detail that is loaded)."""
-    global _spot_dirty
-    with _spot_lock:
-        if _spot_points is not None and _add_starts(_spot_points, gid, detail):
-            _spot_dirty = True
-        if _spot_points is not None and _note_meta(detail):
-            _spot_dirty = True
-
-
-def load_start_points():
-    """Load the remembered start points; the first time, they are collected from the replay details
-    already on disk. Runs in the background."""
-    global _spot_points, _spot_dirty
-    store, found = {}, False
-    try:
-        with open(START_POINTS_FILE, encoding='utf-8') as fh:
-            store = json.load(fh)
-        found = isinstance(store, dict)
-    except (OSError, ValueError):
-        pass
-    meta, meta_found = {}, False
+def load_map_meta():
+    """Load the remembered lists; the first time, they are collected from the replay details already
+    on disk. Runs in the background."""
+    global _meta_dirty
+    store, times, found = {}, {}, False
     try:
         with open(MAP_META_FILE, encoding='utf-8') as fh:
-            meta = json.load(fh)
-        meta_found = isinstance(meta, dict)
-    except (OSError, ValueError):
+            saved = json.load(fh)
+        store, times = saved['lists'], saved['times']
+        found = isinstance(store, dict) and isinstance(times, dict)
+    except (OSError, ValueError, KeyError, TypeError):
         pass
-    if not meta_found:
-        meta = {}
-    if not found or not meta_found:
-        if not found:
-            store = {}
+    if not found:
+        store, times = {}, {}
         try:
             names = os.listdir(DETAIL_CACHE_DIR)
         except OSError:
             names = []
-        newest = {}
         for name in names:
             if name.endswith('.json'):
                 try:
                     with open(os.path.join(DETAIL_CACHE_DIR, name), encoding='utf-8') as fh:
                         d = json.load(fh)
-                    d = d.get('data', d) if isinstance(d, dict) else None
-                    if not found:
-                        _add_starts(store, name[:-5], d)
-                    fn, raw = ((d or {}).get('Map') or {}).get('fileName'), _meta_raw(d)
-                    if not meta_found and fn and raw and str(d.get('startTime')) >= newest.get(fn, ''):
-                        newest[fn] = str(d.get('startTime'))
-                        meta[fn] = raw
+                    _note_meta(store, times, d.get('data', d) if isinstance(d, dict) else None)
                 except (OSError, ValueError, AttributeError):
                     pass
-    with _spot_lock:
-        if _spot_points:                    # games recorded meanwhile
-            for fn, games in _spot_points.items():
-                store.setdefault(fn, {}).update(games)
-        _spot_points = store
-        for fn, raw in meta.items():
-            _map_meta.setdefault(fn, raw)          # games recorded meanwhile are newer
-        _spot_dirty = not found or not meta_found
-        _learned.clear()
-    save_start_points()
-
-
-def save_start_points():
-    global _spot_dirty
-    with _spot_lock:
-        if not _spot_dirty or _spot_points is None:
-            return
-        data = json.dumps(_spot_points, separators=(',', ':'))
-        meta = json.dumps(_map_meta, separators=(',', ':'))
-        _spot_dirty = False
     try:
-        os.makedirs(APP_DIR, exist_ok=True)
-        for path, text in ((START_POINTS_FILE, data), (MAP_META_FILE, meta)):
-            tmp = path + '.part'
-            with open(tmp, 'w', encoding='utf-8') as fh:
-                fh.write(text)
-            os.replace(tmp, path)
+        os.remove(_OLD_START_POINTS)
     except OSError:
         pass
+    with _meta_lock:
+        for fn, raw in list(_map_meta.items()):      # games recorded meanwhile
+            if _map_meta_time.get(fn, '') >= times.get(fn, ''):
+                store[fn], times[fn] = raw, _map_meta_time[fn]
+        _map_meta.clear()
+        _map_meta.update(store)
+        _map_meta_time.clear()
+        _map_meta_time.update(times)
+        _meta_dirty = _meta_dirty or not found
+    save_map_meta()
 
 
-def _cluster(points, r):
-    """Group points that lie close together. Returns [(x, z, count)], biggest groups first, and the
-    number of points that belong to a group."""
-    cell = {}
-    for p in points:
-        cell.setdefault((int(p[0] // r), int(p[1] // r)), []).append(p)
-
-    def near(x, z):
-        cx, cz = int(x // r), int(z // r)
-        return [q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in cell.get((cx + i, cz + j), ())
-                if (q[0] - x) ** 2 + (q[1] - z) ** 2 < r * r]
-    dens = sorted(points, key=lambda p: -len(near(p[0], p[1])))
-    centers = []
-    for p in dens:
-        if any((p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 < (r * 1.2) ** 2 for c in centers):
-            continue
-        mem = near(p[0], p[1])
-        x = sum(q[0] for q in mem) / len(mem)
-        z = sum(q[1] for q in mem) / len(mem)
-        mem = near(x, z)
-        if mem:
-            x = sum(q[0] for q in mem) / len(mem)
-            z = sum(q[1] for q in mem) / len(mem)
-        if mem and not any((x - c[0]) ** 2 + (z - c[1]) ** 2 < r * r for c in centers):
-            centers.append((x, z, len(mem)))
-    return sorted(centers, key=lambda c: -c[2])
-
-
-def _number_spots(spots, api_pos, api_nums, W, H):
-    """Numbers for learned spots: the number of the listed position at the same place; spots that
-    were moved get the number of the listed position(s) nearest to them that no spot matched, so
-    opposite spots keep sharing a number."""
-    n = len(spots)
-    nums = [None] * n
-    pairs = sorted(((s['x'] - a['x']) ** 2 + (s['z'] - a['z']) ** 2, i, j)
-                   for i, s in enumerate(spots) for j, a in enumerate(api_pos))
-    used = set()
-    for d2, i, j in pairs:
-        if d2 > 500 ** 2:
-            break
-        if nums[i] is None and j not in used:
-            nums[i] = api_nums[j]
-            used.add(j)
-    tol = max(W, H) * 0.06
-    # Which mirroring makes two spots "opposite" on this map: the one the matched pairs agree on.
-    votes = [0] * len(_mirror_points(spots[0], W, H)) if spots else []
-    for i in range(n):
-        for k in range(i + 1, n):
-            if nums[i] is not None and nums[i] == nums[k]:
-                for t, (x, z) in enumerate(_mirror_points(spots[i], W, H)):
-                    if abs(x - spots[k]['x']) < tol and abs(z - spots[k]['z']) < tol:
-                        votes[t] += 1
-    best = max(range(len(votes)), key=lambda t: votes[t]) if votes and max(votes) else None
-
-    paired = len(set(api_nums)) < len(api_nums)     # the map numbers opposite spots alike
-
-    def opposite(a, b):
-        if not paired:
-            return False
-        if best is None:
-            return _is_mirror(a, b, W, H, tol)
-        x, z = _mirror_points(a, W, H)[best]
-        return abs(x - b['x']) < tol and abs(z - b['z']) < tol
-    taken = {x for x in nums if x is not None}
-    free = [j for j in range(len(api_pos)) if j not in used and api_nums[j] not in taken]
-    nxt = max(api_nums + [0]) + 1
-    for i in range(n):
-        if nums[i] is not None:
-            continue
-        group = [i] + [k for k in range(n) if k != i and nums[k] is None
-                       and opposite(spots[i], spots[k])][:1]
-        partner = next((k for k in range(n) if nums[k] is not None and k != i
-                        and opposite(spots[i], spots[k])
-                        and sum(1 for m in nums if m == nums[k]) < 2), None)
-        if partner is not None:                 # its opposite spot is known
-            num = nums[partner]
-            group = [i]
-        elif free:
-            j = min(free, key=lambda j: min((spots[g]['x'] - api_pos[j]['x']) ** 2 +
-                                            (spots[g]['z'] - api_pos[j]['z']) ** 2 for g in group))
-            num = api_nums[j]
-            free = [k for k in free if api_nums[k] != num]
-        else:
-            num, nxt = nxt, nxt + 1
-        for g in group:
-            nums[g] = num
-    return nums
-
-
-def learned_spots(fn, api_pos, api_nums, W, H):
-    """(positions, numbers) from where players of this map really started, or None if there are too
-    few games, or players place themselves freely on this map."""
-    with _spot_lock:
-        games = (_spot_points or {}).get(fn)
-        if not games or len(games) < 2:
-            return None
-        count = len(games)
-        old = _learned.get(fn)
-        if old and (count - old[0]) < max(1, old[0] // 10):      # recompute as more games come in
-            return old[1]
-        pts = [p for g in games.values() for p in g]
-        most = max(len(g) for g in games.values())
-    pts = [p for p in pts if 0 < p[0] < W and 0 < p[1] < H]      # (0, 0): did not place
-    result = None
-    if len(pts) < 24:
-        with _spot_lock:
-            _learned[fn] = (count, None)
-        return None
-    centers = _cluster(pts, SPOT_RADIUS)
-    # a game can't use more spots than it has players: smaller groups are players who stood off a spot
-    big = [c for c in centers if c[2] >= max(2, count * 0.15)][:most]
-    on_spot = sum(c[2] for c in big) / len(pts)
-    r2 = (SPOT_RADIUS + 100) ** 2
-    api_fit = sum(1 for p in pts if any((p[0] - a['x']) ** 2 + (p[1] - a['z']) ** 2 < r2 for a in api_pos)) / len(pts)
-    # Only where the listed positions clearly don't fit, and the games show clear fixed spots
-    # (on maps where players place freely, the listed positions are kept).
-    if len(big) >= 4 and on_spot >= 0.85 and api_fit < 0.9 and on_spot - api_fit >= 0.1:
-        spots = [{'x': round(c[0]), 'z': round(c[1])} for c in big]
-        spots.sort(key=lambda s: (s['x'], s['z']))
-        result = (spots, _number_spots(spots, api_pos, api_nums, W, H))
-    with _spot_lock:
-        _learned[fn] = (count, result)
-    return result
+def save_map_meta():
+    global _meta_dirty
+    with _meta_lock:
+        if not _meta_dirty:
+            return
+        text = json.dumps({'lists': _map_meta, 'times': _map_meta_time}, separators=(',', ':'))
+        _meta_dirty = False
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = MAP_META_FILE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.replace(tmp, MAP_META_FILE)
+    except OSError:
+        pass
 
 
 def is_ai_name(name, user_id):
