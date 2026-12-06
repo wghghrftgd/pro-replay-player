@@ -598,13 +598,45 @@ def replay_spots(detail, map_pos):
     pos, nums = map_spots(map_pos, detail.get('Map') or {})
     if not pos:
         return {}, pos, nums
-    players = {}
+    players, lobby = {}, 0
     for t in detail.get('AllyTeams') or []:
         for pl in players_of(t) + ais_of(t):
+            lobby += 1
             sp = pl.get('startPos')
             if sp and sp.get('x') is not None and sp.get('z') is not None:
                 players[player_key(pl)] = (sp['x'], sp['z'])
-    return assign_positions(players, pos), pos, nums
+    got = assign_positions(players, pos)
+    if lobby <= SMALL_GAME < len(pos):
+        # A small lobby only uses some of the spots: show those, not the ones for 16 players.
+        keep = set(got.values()) | _small_game_spots((detail.get('Map') or {}).get('fileName') or '', pos)
+        if not _small_known(keep, got):
+            keep |= {i for i in range(len(pos)) if nums[i] in {nums[j] for j in got.values()}}
+        idx = sorted(keep)
+        new = {old: k for k, old in enumerate(idx)}
+        got = {k: new[i] for k, i in got.items()}
+        pos, nums = [pos[i] for i in idx], [nums[i] for i in idx]
+    return got, pos, nums
+
+
+SMALL_GAME = 8      # lobbies with up to this many players show only the spots such lobbies use
+
+
+def _small_game_spots(fn, pos):
+    """Spots (indices into pos) that remembered games with at most SMALL_GAME players on this map used."""
+    with _spot_lock:
+        games = [g for g in ((_spot_points or {}).get(fn) or {}).values() if 2 <= len(g) <= SMALL_GAME]
+    if len(games) < 2:
+        return set()
+    used = {}
+    for g in games:
+        for i in assign_positions({k: tuple(p) for k, p in enumerate(g)}, pos).values():
+            used[i] = used.get(i, 0) + 1
+    return {i for i, c in used.items() if c >= max(2, len(games) * 0.2)}
+
+
+def _small_known(keep, got):
+    """Whether the small-lobby spots were learned (more spots than the players stand on)."""
+    return len(keep) > len(set(got.values()))
 
 
 # ---------------------------------------------------------------- start spots learned from real games
@@ -799,7 +831,7 @@ def learned_spots(fn, api_pos, api_nums, W, H):
     few games, or players place themselves freely on this map."""
     with _spot_lock:
         games = (_spot_points or {}).get(fn)
-        if not games or len(games) < 3:
+        if not games or len(games) < 2:
             return None
         count = len(games)
         old = _learned.get(fn)
