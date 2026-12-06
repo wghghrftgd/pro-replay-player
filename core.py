@@ -799,27 +799,29 @@ def learned_spots(fn, api_pos, api_nums, W, H):
     few games, or players place themselves freely on this map."""
     with _spot_lock:
         games = (_spot_points or {}).get(fn)
-        if not games or len(games) < 8:
+        if not games or len(games) < 3:
             return None
         count = len(games)
         old = _learned.get(fn)
-        if old and (count - old[0]) < max(10, old[0] // 10):
+        if old and (count - old[0]) < max(1, old[0] // 10):      # recompute as more games come in
             return old[1]
         pts = [p for g in games.values() for p in g]
+        most = max(len(g) for g in games.values())
     pts = [p for p in pts if 0 < p[0] < W and 0 < p[1] < H]      # (0, 0): did not place
     result = None
-    if not pts:
+    if len(pts) < 24:
         with _spot_lock:
             _learned[fn] = (count, None)
         return None
     centers = _cluster(pts, SPOT_RADIUS)
-    big = [c for c in centers if c[2] >= max(3, count * 0.15)]
+    # a game can't use more spots than it has players: smaller groups are players who stood off a spot
+    big = [c for c in centers if c[2] >= max(2, count * 0.15)][:most]
     on_spot = sum(c[2] for c in big) / len(pts)
     r2 = (SPOT_RADIUS + 100) ** 2
     api_fit = sum(1 for p in pts if any((p[0] - a['x']) ** 2 + (p[1] - a['z']) ** 2 < r2 for a in api_pos)) / len(pts)
     # Only where the listed positions clearly don't fit, and the games show clear fixed spots
     # (on maps where players place freely, the listed positions are kept).
-    if len(big) >= 4 and on_spot >= 0.85 and api_fit < 0.85 and on_spot - api_fit >= 0.15:
+    if len(big) >= 4 and on_spot >= 0.85 and api_fit < 0.9 and on_spot - api_fit >= 0.1:
         spots = [{'x': round(c[0]), 'z': round(c[1])} for c in big]
         spots.sort(key=lambda s: (s['x'], s['z']))
         result = (spots, _number_spots(spots, api_pos, api_nums, W, H))
