@@ -889,22 +889,10 @@ def parse_local_replay(path, map_pos=None):
     mp = {'scriptName': top.get('mapname') or ''}
     enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
     W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
-    team_box = {}
-    for sec, kv in subs.items():
-        m = re.fullmatch(r'team(\d+)', sec)
-        if m:
-            b = subs.get('allyteam' + (kv.get('allyteam') or '').strip()) or {}
-            try:
-                team_box[int(m.group(1))] = tuple(float(b[k]) for k in
-                                                  ('startrectleft', 'startrecttop', 'startrectright', 'startrectbottom'))
-            except (KeyError, ValueError):
-                pass
+    team_box = _team_boxes(subs)
 
     def in_box(tnum, x, z):
-        b = team_box.get(tnum)
-        if not b or W <= 0 or H <= 0 or b[0] >= b[2] or b[1] >= b[3]:
-            return True
-        return b[0] * W + 1 < x < b[2] * W - 1 and b[1] * H + 1 < z < b[3] * H - 1
+        return _in_box(team_box.get(tnum), W, H, x, z)
 
     start_pos = {}
     stream_sz = demo_sz if demo_sz > 0 else len(raw) - hdr_size - script_sz
@@ -1053,6 +1041,100 @@ def parse_local_replay(path, map_pos=None):
         'AllyTeams': ally_teams,
         'gameSettings': {'mapmetadata_startpos': (subs.get('modoptions') or {}).get('mapmetadata_startpos') or ''},
     }
+
+
+def _team_boxes(subs):
+    """{team number: (left, top, right, bottom)} start boxes (0..1) from a start script."""
+    out = {}
+    for sec, kv in subs.items():
+        m = re.fullmatch(r'team(\d+)', sec)
+        if m:
+            b = subs.get('allyteam' + (kv.get('allyteam') or '').strip()) or {}
+            try:
+                out[int(m.group(1))] = tuple(float(b[k]) for k in
+                                             ('startrectleft', 'startrecttop', 'startrectright', 'startrectbottom'))
+            except (KeyError, ValueError):
+                pass
+    return out
+
+
+def _in_box(b, W, H, x, z):
+    """BAR's own test (game_initial_spawn): a start position must lie inside the team's start box."""
+    if not b or W <= 0 or H <= 0 or b[0] >= b[2] or b[1] >= b[3]:
+        return True
+    return b[0] * W + 1 < x < b[2] * W - 1 and b[1] * H + 1 < z < b[3] * H - 1
+
+
+# ---------------------------------------------------------------- real start positions of online games
+# The replay server keeps only the last start position each player clicked, also when BAR refused it.
+# Every click is in the replay file, right at its start: so the first few hundred KB of it are read
+# (not the whole file) to find the last click inside the box, where the player really started.
+def needs_real_starts(detail):
+    """Whether an online game has a start position BAR refused (and it was not looked up yet)."""
+    if not detail or detail.get('_local') or detail.get('_realStarts') or not detail.get('fileName'):
+        return False
+    return any(pl.get('startPos') and not start_pos(pl, t, detail.get('Map'))
+               for t in detail.get('AllyTeams') or [] for pl in players_of(t) + ais_of(t))
+
+
+def fetch_real_starts(detail, limit=4 << 20):
+    """{team number: {'x', 'z'}}: the last start position inside the box per team, read from the start
+    of the replay file. None if the file can't be read."""
+    url = DEMO_STORE + urllib.parse.quote(detail['fileName'])
+    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    mp = detail.get('Map') or {}
+    W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    raw = bytearray()
+    boxes, pos, got, read = None, None, {}, 0
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            while read < limit:
+                chunk = r.read(32768)
+                if not chunk:
+                    break
+                read += len(chunk)
+                raw += dec.decompress(chunk)
+                if boxes is None:
+                    if len(raw) < 352:
+                        continue
+                    if raw[:15] != b'spring demofile':
+                        return None
+                    hdr = struct.unpack_from('<i', raw, 20)[0]
+                    script_sz = struct.unpack_from('<i', raw, 304)[0]
+                    if len(raw) < hdr + script_sz:
+                        continue
+                    _top, subs = _parse_tdf_game(bytes(raw[hdr:hdr + script_sz]).decode('utf-8', 'replace'))
+                    boxes, pos = _team_boxes(subs), hdr + script_sz
+                while pos + 8 <= len(raw):
+                    _t, plen = struct.unpack_from('<fI', raw, pos)
+                    if pos + 8 + plen > len(raw):
+                        break
+                    pos += 8
+                    if plen:
+                        mid = raw[pos]
+                        if mid == 36 and plen >= 16:
+                            _m, _pn, tnum, _rd, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
+                            if (x != 0 or z != 0) and _in_box(boxes.get(tnum), W, H, x, z):
+                                got[tnum] = {'x': round(x), 'z': round(z)}
+                        elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
+                            return got
+                    pos += plen
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    return None
+
+
+def apply_real_starts(detail, starts):
+    """Put the real start positions into a game's details (players whose last click BAR refused)."""
+    for t in detail.get('AllyTeams') or []:
+        for pl in players_of(t) + ais_of(t):
+            sp = pl.get('startPos')
+            if sp and not start_pos(pl, t, detail.get('Map')):
+                real = starts.get(pl.get('teamId'))
+                pl['startPos'] = dict(real) if real else None
+    detail['_realStarts'] = True
+    return detail
 
 
 # ---------------------------------------------------------------- your own BAR name

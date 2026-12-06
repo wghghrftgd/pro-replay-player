@@ -1098,6 +1098,7 @@ class MainWindow(QMainWindow):
         self.map_names = []
         self.map_pos = core.load_map_positions()    # map file name -> numbered start positions
         self.spot_cache = {}
+        self.real_starts = {}       # game id -> future reading where players really started (or None: done)
         self.maps_future = None if core.file_fresh(core.MAP_POS_CACHE, 3) else POOL.submit(core.fetch_maps)
         self.spots_future = POOL.submit(core.load_map_meta)        # BAR's start position lists, per map
         self.search_cancel = None
@@ -1673,6 +1674,10 @@ class MainWindow(QMainWindow):
             self.finish_search()
         elif self.search_future and self.search_spot:
             self.update_status()        # progress of the position check
+        for key, fu in list(self.real_starts.items()):
+            if fu is not None and fu.done():
+                self.real_starts[key] = None
+                self._got_real_starts(key, fu)
         if self.spots_future and self.spots_future.done():
             self.spots_future = None
             self.set_map_positions(self.map_pos)
@@ -2231,8 +2236,31 @@ class MainWindow(QMainWindow):
         self.cmb_pos.setEnabled(top > 0)
         self.cmb_pos.blockSignals(False)
 
+    def _got_real_starts(self, key, fu):
+        try:
+            starts = fu.result()
+        except Exception:
+            starts = None
+        d = self.detail_cache.get(key)
+        if starts is None or not isinstance(d, dict):
+            return          # not readable now: shown without the refused positions
+        core.apply_real_starts(d, starts)
+        gid = str(d.get('id') or '')
+        if re.fullmatch(r'[0-9a-f]{32}', gid):        # kept, so it is read only once
+            try:
+                with open(os.path.join(core.DETAIL_CACHE_DIR, gid + '.json'), 'w', encoding='utf-8') as fh:
+                    json.dump(d, fh, separators=(',', ':'))
+            except OSError:
+                pass
+        self.spot_cache.pop(key, None)
+        self.preview_online.update()
+        self.preview_local.update()
+
     def spots(self, key, d):
         """Numbered start positions of a replay: (who -> index, positions, numbers)."""
+        if key not in self.real_starts and core.needs_real_starts(d):
+            # a start position BAR refused: read the real ones from the start of the replay file
+            self.real_starts[key] = POOL.submit(core.fetch_real_starts, d)
         s = self.spot_cache.get(key)
         if s is None:
             s = self.spot_cache[key] = core.replay_spots(d, self.map_pos)
