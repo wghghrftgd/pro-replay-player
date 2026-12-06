@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import types
-from collections import Counter, deque
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QSize, QUrl, QEvent, QFileInfo, QDate, Signal
@@ -1080,7 +1080,6 @@ class MainWindow(QMainWindow):
         self._local_cache_dirty = False
         self._local_cache_last_save = time.monotonic()
         self._file_stats = {}       # path -> (size, int_mtime)
-        self._player_choices = []
         self.detail_tries = {}
         self.detail_queue = deque()     # online results whose details are still missing
         self.local_queue = deque()      # local replays whose details are still missing
@@ -1136,9 +1135,6 @@ class MainWindow(QMainWindow):
         self.my_name_selected = me
         if me:
             self.my_names.add(me.lower())
-            self.cmb_me.blockSignals(True)
-            self.cmb_me.setEditText(me)
-            self.cmb_me.blockSignals(False)
         self.icons = {k: QPixmap(v) for k, v in core.extract_faction_icons().items()}
         self.load_list()
         if self.my_names:
@@ -1146,7 +1142,6 @@ class MainWindow(QMainWindow):
             for k, d in self.detail_cache.items():
                 if k.startswith('local:') and d:
                     self.add_my_aliases(d)
-        self._refresh_player_choices()
 
     def _bar_icon(self):
         # The app's own logo (title bar, taskbar, Alt+Tab)
@@ -1178,21 +1173,6 @@ class MainWindow(QMainWindow):
         self.tab_online.clicked.connect(lambda: self.show_page('online'))
         nav.addWidget(tabbar)
         nav.addStretch(1)
-        lbl_me = QLabel('Player:')
-        lbl_me.setProperty('muted', True)
-        self.cmb_me = QComboBox()
-        self.cmb_me.setEditable(True)
-        self.cmb_me.setInsertPolicy(QComboBox.NoInsert)
-        self.cmb_me.setMinimumWidth(190)
-        self.cmb_me.setToolTip('Your BAR player name used for the Result column and map highlight in My Replays')
-        self.cmb_me.lineEdit().setPlaceholderText('Your player name…')
-        self.cmb_me.lineEdit().setClearButtonEnabled(True)
-        self.cmb_me.activated.connect(lambda _i: self.set_my_name(self.cmb_me.currentText()))
-        self.cmb_me.lineEdit().returnPressed.connect(lambda: self.set_my_name(self.cmb_me.currentText()))
-        self.cmb_me.lineEdit().editingFinished.connect(lambda: self.set_my_name(self.cmb_me.currentText()))
-        nav.addWidget(lbl_me)
-        nav.addSpacing(6)
-        nav.addWidget(self.cmb_me)
         outer.addLayout(nav)
 
         self.pages = QStackedWidget()
@@ -1723,7 +1703,6 @@ class MainWindow(QMainWindow):
                     if self.preview_local.key == key:
                         self.request_map_image(d)
                     self.update_local_item(path)
-                    self._refresh_player_choices()
                 else:
                     self.detail_cache[key] = False
                     self.update_local_item(path)
@@ -1776,7 +1755,6 @@ class MainWindow(QMainWindow):
                         self.request_map_image(d)
                         m = re.search(r'/replays/([0-9a-f]{32})$', p['url'])
                         self._record_local_cache(path, gid or (m.group(1) if m else None), sec, 'ok')
-                        self._refresh_player_choices()
                         self.update_local_item(path)
                     else:
                         if getattr(exc, 'code', None) == 404:
@@ -1854,45 +1832,9 @@ class MainWindow(QMainWindow):
                 self.add_my_aliases(d)
             for d in local_details:
                 self.add_my_aliases(d)
-        if self.cmb_me.currentText().strip() != name:
-            self.cmb_me.blockSignals(True)
-            self.cmb_me.setEditText(name)
-            self.cmb_me.blockSignals(False)
         self.apply_filter(self.list)
         self.list.viewport().update()
         self.preview_local.update()
-
-    def _refresh_player_choices(self):
-        if self.cmb_me.view().isVisible() or self.cmb_me.lineEdit().hasFocus():
-            return
-        counts = Counter()
-        display = {}
-        for k, d in self.detail_cache.items():
-            if not k.startswith('local:') or not d:
-                continue
-            for t in d.get('AllyTeams') or []:
-                for p in core.players_of(t):
-                    nm = (p.get('name') or '').strip()
-                    if nm:
-                        low = nm.lower()
-                        counts[low] += 1
-                        display[low] = nm
-        choices = [display[low] for low, _cnt in counts.most_common(80)]
-        if self.my_name_selected and self.my_name_selected.lower() not in counts:
-            choices.insert(0, self.my_name_selected)
-        if choices == self._player_choices:
-            return
-        self._player_choices = choices
-        cur = self.cmb_me.currentText()
-        self.cmb_me.blockSignals(True)
-        self.cmb_me.clear()
-        self.cmb_me.addItems(choices)
-        self.cmb_me.setEditText(cur)
-        comp = QCompleter(choices, self.cmb_me)
-        comp.setCaseSensitivity(Qt.CaseInsensitive)
-        comp.setFilterMode(Qt.MatchContains)
-        self.cmb_me.setCompleter(comp)
-        self.cmb_me.blockSignals(False)
 
     def _record_local_cache(self, path, gid, sec, status):
         st = self._file_stats.get(path)
@@ -1941,7 +1883,6 @@ class MainWindow(QMainWindow):
                 self.request_map_image(d)
                 self.preview_local.update()
             self.update_local_item(path)
-            self._refresh_player_choices()
             return
         if path not in self.local_parse_pending:
             self.local_parse_pending[path] = POOL.submit(core.parse_local_replay, path, dict(self.map_pos))
@@ -2013,7 +1954,6 @@ class MainWindow(QMainWindow):
                 self.local_queue.append(path)
         self.list.sort_by_date()
         self.apply_filter(self.list)
-        self._refresh_player_choices()
 
     def set_local_item(self, it, d):
         it.setText(1, core.mode_label(d))
@@ -2062,7 +2002,6 @@ class MainWindow(QMainWindow):
                 if self.preview_local.key == key:
                     self.request_map_image(d)
                 self.update_local_item(path)
-                self._refresh_player_choices()
             else:
                 self._record_local_cache(path, gid, sec, 'pending')
                 if self.detail_downloads() >= 2 and self.preview_local.key != key:
@@ -2102,7 +2041,6 @@ class MainWindow(QMainWindow):
                 self._record_local_cache(path, gid, sec, 'ok')
                 self.detail_cache[key] = d
                 self.update_local_item(path)
-                self._refresh_player_choices()
                 continue
             self.start_download('detail', key, f'{API}/replays/{gid}')
             return
