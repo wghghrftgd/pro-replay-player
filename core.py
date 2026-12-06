@@ -43,7 +43,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 5      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 6      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -889,12 +889,7 @@ def parse_local_replay(path, map_pos=None):
     mp = {'scriptName': top.get('mapname') or ''}
     enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
     W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
-    team_box = _team_boxes(subs)
-
-    def in_box(tnum, x, z):
-        return _in_box(team_box.get(tnum), W, H, x, z)
-
-    start_pos = {}
+    clicks = []
     stream_sz = demo_sz if demo_sz > 0 else len(raw) - hdr_size - script_sz
     started_at = last_t = None
     if stream_sz > 0:
@@ -911,8 +906,8 @@ def parse_local_replay(path, map_pos=None):
                 if mid == 36 and plen >= 16:
                     _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
                     x, z = round(x), round(z)       # the engine rounds start positions, then BAR checks them
-                    if (x != 0 or z != 0) and in_box(tnum, x, z):
-                        start_pos[tnum] = {'x': x, 'z': z}
+                    if x != 0 or z != 0:
+                        clicks.append((tnum, x, z))
                 elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
                     started_at = t
                     if game_t > 0:
@@ -920,6 +915,7 @@ def parse_local_replay(path, map_pos=None):
             pos += plen
     if game_t <= 0 and started_at is not None and last_t:
         game_t = int(max(0, last_t - started_at))
+    start_pos, moved_boxes = _real_starts(subs, clicks, W, H)
 
     # Parse teams, allyteams, players, AIs
     teams_info = {}
@@ -969,6 +965,9 @@ def parse_local_replay(path, map_pos=None):
                     }
             except ValueError:
                 pass
+
+    for aid, b in moved_boxes.items():
+        ally_boxes[aid] = _box_dict(b)
 
     ally_map = {}
     for aid in set(ally_boxes) | {ti['ally'] for ti in teams_info.values()}:
@@ -1066,11 +1065,66 @@ def _in_box(b, W, H, x, z):
     return b[0] * W + 1 < x < b[2] * W - 1 and b[1] * H + 1 < z < b[3] * H - 1
 
 
+def _box_dict(b):
+    return {'left': b[0], 'top': b[1], 'right': b[2], 'bottom': b[3]}
+
+
+def _real_starts(subs, clicks, W, H):
+    """Where each team really started, from its start clicks [(team, x, z), ...] in order.
+    BAR can shuffle the start boxes between the ally teams (modoption teamffa_start_boxes_shuffle); the
+    start script still names the old box then. So an ally team's real box is the one most of its players
+    clicked inside. Returns ({team: {'x', 'z'}} the last click inside the real box,
+    {ally team: (left, top, right, bottom)} for the ally teams whose box was moved)."""
+    ally_of, boxes = {}, {}
+    for sec, kv in subs.items():
+        m = re.fullmatch(r'(team|allyteam)(\d+)', sec)
+        if not m:
+            continue
+        try:
+            if m.group(1) == 'team':
+                ally_of[int(m.group(2))] = int(kv.get('allyteam', ''))
+            else:
+                boxes[int(m.group(2))] = tuple(float(kv[k]) for k in
+                                               ('startrectleft', 'startrecttop', 'startrectright', 'startrectbottom'))
+        except (KeyError, ValueError):
+            pass
+    # Boxes the host drew in the lobby (0..200 units) can stand in for the script's boxes
+    candidates = dict(boxes)
+    try:
+        ov = (subs.get('modoptions') or {}).get('mapmetadata_startbox_override') or ''
+        ov = json.loads(zlib.decompress(base64.urlsafe_b64decode(ov + '=' * (-len(ov) % 4)))) if ov else {}
+        for i, b in enumerate(ov.get('startboxes') or []):
+            pts = b.get('poly') or []
+            if len(pts) == 2:
+                xs, ys = sorted(p['x'] / 200 for p in pts), sorted(p['y'] / 200 for p in pts)
+                candidates[('lobby', i)] = (xs[0], ys[0], xs[1], ys[1])
+    except (ValueError, TypeError, KeyError, AttributeError, zlib.error):
+        pass
+    votes = {}
+    for tnum in {c[0] for c in clicks}:
+        a = ally_of.get(tnum)
+        for b_a, b in candidates.items():
+            if any(t == tnum and _in_box(b, W, H, x, z) for t, x, z in clicks):
+                votes.setdefault(a, {}).setdefault(b_a, 0)
+                votes[a][b_a] += 1
+    moved = {}
+    for a, v in votes.items():
+        best = max(v, key=v.get)
+        if a in boxes and v[best] > v.get(a, 0) and candidates[best] != boxes[a]:
+            moved[a] = candidates[best]
+    starts = {}
+    for t, x, z in clicks:
+        a = ally_of.get(t)
+        if _in_box(moved.get(a) or boxes.get(a), W, H, x, z):
+            starts[t] = {'x': x, 'z': z}
+    return starts, moved
+
+
 # ---------------------------------------------------------------- real start positions of online games
 # The replay server keeps only the last start position each player clicked, also when BAR refused it.
 # Every click is in the replay file, right at its start: so the first few hundred KB of it are read
 # (not the whole file) to find the last click inside the box, where the player really started.
-REAL_STARTS_VERSION = 2     # raise when fetch_real_starts changes, so games are read again
+REAL_STARTS_VERSION = 3     # raise when fetch_real_starts changes, so games are read again
 
 
 def needs_real_starts(detail):
@@ -1084,15 +1138,16 @@ def needs_real_starts(detail):
 
 
 def fetch_real_starts(detail, limit=4 << 20):
-    """{team number: {'x', 'z'}}: the last start position inside the box per team, read from the start
-    of the replay file. None if the file can't be read."""
+    """{'starts': {team number: {'x', 'z'}}, 'boxes': {ally team: box}}: the last start position inside
+    the box per team, and the boxes BAR shuffled, read from the start of the replay file.
+    None if the file can't be read."""
     url = DEMO_STORE + urllib.parse.quote(detail['fileName'])
     req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
     mp = detail.get('Map') or {}
     W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
     dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
     raw = bytearray()
-    boxes, pos, got, read = None, None, {}, 0
+    subs, pos, clicks, read = None, None, [], 0
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             while read < limit:
@@ -1101,7 +1156,7 @@ def fetch_real_starts(detail, limit=4 << 20):
                     break
                 read += len(chunk)
                 raw += dec.decompress(chunk)
-                if boxes is None:
+                if subs is None:
                     if len(raw) < 352:
                         continue
                     if raw[:15] != b'spring demofile':
@@ -1111,7 +1166,7 @@ def fetch_real_starts(detail, limit=4 << 20):
                     if len(raw) < hdr + script_sz:
                         continue
                     _top, subs = _parse_tdf_game(bytes(raw[hdr:hdr + script_sz]).decode('utf-8', 'replace'))
-                    boxes, pos = _team_boxes(subs), hdr + script_sz
+                    pos = hdr + script_sz
                 while pos + 8 <= len(raw):
                     _t, plen = struct.unpack_from('<fI', raw, pos)
                     if pos + 8 + plen > len(raw):
@@ -1122,10 +1177,11 @@ def fetch_real_starts(detail, limit=4 << 20):
                         if mid == 36 and plen >= 16:
                             _m, _pn, tnum, _rd, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
                             x, z = round(x), round(z)       # rounded by the engine before BAR checks
-                            if (x != 0 or z != 0) and _in_box(boxes.get(tnum), W, H, x, z):
-                                got[tnum] = {'x': x, 'z': z}
+                            if x != 0 or z != 0:
+                                clicks.append((tnum, x, z))
                         elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
-                            return got
+                            starts, moved = _real_starts(subs, clicks, W, H)
+                            return {'starts': starts, 'boxes': moved}
                     pos += plen
     except (OSError, ValueError, zlib.error, struct.error):
         return None
@@ -1134,7 +1190,12 @@ def fetch_real_starts(detail, limit=4 << 20):
 
 def apply_real_starts(detail, starts):
     """Put the real start positions into a game's details (players whose last click BAR refused)."""
+    boxes = starts.get('boxes') or {}
+    starts = starts.get('starts') or {}
     for t in detail.get('AllyTeams') or []:
+        b = boxes.get(t.get('allyTeamId'))
+        if b:
+            t['startBox'] = _box_dict(b)        # BAR gave this team another start box
         for pl in players_of(t) + ais_of(t):
             real = starts.get(pl.get('teamId'))
             if real and not start_pos(pl, t, detail.get('Map')):
