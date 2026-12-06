@@ -94,7 +94,10 @@ def main():
     if not d:
         return 0
     Paths.set(d)
-    play.fix_replay_buttons_once(d)
+    try:
+        play.fix_replay_buttons_once(d)     # housekeeping only: never keeps the app from starting
+    except Exception:
+        log_error(traceback.format_exc())
     return gui.run(args.files)
 
 

@@ -91,9 +91,11 @@ def _bar_running():
     """Whether a BAR game/lobby (spring) is running right now."""
     try:
         if os.name == 'nt':
-            out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq spring.exe', '/NH'], capture_output=True,
-                                 text=True, timeout=10, creationflags=0x08000000).stdout
-            return 'spring.exe' in out.lower()
+            r = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq spring.exe', '/NH'], capture_output=True,
+                               text=True, errors='replace', timeout=10, creationflags=0x08000000)
+            if r.returncode != 0 or not r.stdout:
+                return True     # tasklist gave no answer: unknown
+            return 'spring.exe' in r.stdout.lower()
         return subprocess.run(['pgrep', '-x', 'spring'], capture_output=True, timeout=10).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return True     # unknown: better not touch BAR's files
