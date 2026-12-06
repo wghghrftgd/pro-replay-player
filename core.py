@@ -43,7 +43,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 4      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 5      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -910,8 +910,9 @@ def parse_local_replay(path, map_pos=None):
                 mid = raw[pos]
                 if mid == 36 and plen >= 16:
                     _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
+                    x, z = round(x), round(z)       # the engine rounds start positions, then BAR checks them
                     if (x != 0 or z != 0) and in_box(tnum, x, z):
-                        start_pos[tnum] = {'x': round(x), 'z': round(z)}
+                        start_pos[tnum] = {'x': x, 'z': z}
                 elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
                     started_at = t
                     if game_t > 0:
@@ -1069,10 +1070,15 @@ def _in_box(b, W, H, x, z):
 # The replay server keeps only the last start position each player clicked, also when BAR refused it.
 # Every click is in the replay file, right at its start: so the first few hundred KB of it are read
 # (not the whole file) to find the last click inside the box, where the player really started.
+REAL_STARTS_VERSION = 2     # raise when fetch_real_starts changes, so games are read again
+
+
 def needs_real_starts(detail):
     """Whether an online game has a start position BAR refused (and it was not looked up yet)."""
-    if not detail or detail.get('_local') or detail.get('_realStarts') or not detail.get('fileName'):
+    if not detail or detail.get('_local') or detail.get('_realStarts') == REAL_STARTS_VERSION or not detail.get('fileName'):
         return False
+    if detail.get('_realStarts'):
+        return True         # read with an older version: read again
     return any(pl.get('startPos') and not start_pos(pl, t, detail.get('Map'))
                for t in detail.get('AllyTeams') or [] for pl in players_of(t) + ais_of(t))
 
@@ -1115,8 +1121,9 @@ def fetch_real_starts(detail, limit=4 << 20):
                         mid = raw[pos]
                         if mid == 36 and plen >= 16:
                             _m, _pn, tnum, _rd, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
+                            x, z = round(x), round(z)       # rounded by the engine before BAR checks
                             if (x != 0 or z != 0) and _in_box(boxes.get(tnum), W, H, x, z):
-                                got[tnum] = {'x': round(x), 'z': round(z)}
+                                got[tnum] = {'x': x, 'z': z}
                         elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
                             return got
                     pos += plen
@@ -1129,11 +1136,12 @@ def apply_real_starts(detail, starts):
     """Put the real start positions into a game's details (players whose last click BAR refused)."""
     for t in detail.get('AllyTeams') or []:
         for pl in players_of(t) + ais_of(t):
-            sp = pl.get('startPos')
-            if sp and not start_pos(pl, t, detail.get('Map')):
-                real = starts.get(pl.get('teamId'))
-                pl['startPos'] = dict(real) if real else None
-    detail['_realStarts'] = True
+            real = starts.get(pl.get('teamId'))
+            if real and not start_pos(pl, t, detail.get('Map')):
+                pl['startPos'] = dict(real)     # also players an older version left without one
+            elif pl.get('startPos') and not start_pos(pl, t, detail.get('Map')):
+                pl['startPos'] = None           # never placed inside the box: BAR placed them itself
+    detail['_realStarts'] = REAL_STARTS_VERSION
     return detail
 
 
