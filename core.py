@@ -1,4 +1,5 @@
 """PRO Replay Player - shared logic (no GUI): paths, replay files, engines, online API, labels."""
+import base64
 import gzip
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 
 IS_WIN = sys.platform.startswith('win')
 APP_NAME = 'PRO Replay Player'
@@ -41,7 +43,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 2      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 3      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -580,6 +582,9 @@ def map_spots(map_pos, mp):
     if not e or not e['pos']:
         base = map_base_name(mp.get('scriptName') or '')
         e = next((v for v in map_pos.values() if v['pos'] and base and map_base_name(v['name']) == base), None)
+    meta = _map_meta_spots(mp.get('fileName') or '')
+    if meta:
+        return meta
     if not e or not e['pos']:
         return [], []
     pos, W, H = e['pos'], e['w'], e['h']
@@ -605,6 +610,9 @@ def replay_spots(detail, map_pos):
             sp = pl.get('startPos')
             if sp and sp.get('x') is not None and sp.get('z') is not None:
                 players[player_key(pl)] = (sp['x'], sp['z'])
+    meta = game_spots(detail)
+    if meta:
+        return assign_positions(players, meta[0]), meta[0], meta[1]
     got = assign_positions(players, pos)
     if lobby <= SMALL_GAME < len(pos):
         # A small lobby only uses some of the spots: show those, not the ones for 16 players.
@@ -616,6 +624,87 @@ def replay_spots(detail, map_pos):
         got = {k: new[i] for k, i in got.items()}
         pos, nums = [pos[i] for i in idx], [nums[i] for i in idx]
     return got, pos, nums
+
+
+# ---------------------------------------------------------------- BAR's own start positions
+# The lobby sends the start positions of the map to the game (option mapmetadata_startpos: zlib + base64
+# JSON). For each lobby size (teams x players per team) it lists, per team, the spots in order; the game
+# shows them numbered 1, 2, 3 ... per team. These are the numbers players know, so they are used first.
+MAP_META_FILE = os.path.join(APP_DIR, 'map_startpos.json')
+_map_meta = {}              # map file name -> that option, last seen
+_meta_cache = {}            # option -> decoded JSON (or None)
+
+
+def _decode_meta(raw):
+    if not raw:
+        return None
+    if raw not in _meta_cache:
+        try:
+            b = raw.replace('-', '+').replace('_', '/')
+            data = json.loads(zlib.decompress(base64.b64decode(b + '=' * (-len(b) % 4))).decode('utf-8'))
+            ok = isinstance(data, dict) and isinstance(data.get('positions'), dict) and isinstance(data.get('team'), list)
+        except (ValueError, zlib.error, UnicodeDecodeError):
+            ok = False
+        _meta_cache[raw] = data if ok else None
+    return _meta_cache[raw]
+
+
+def _meta_config_spots(data, cfg):
+    """(positions, numbers) of one lobby-size entry of the option, or None."""
+    pos, nums = [], []
+    try:
+        for side in cfg['sides']:
+            for i, st in enumerate(side['starts'], 1):
+                p = data['positions'][st['spawnPoint']]
+                pos.append({'x': float(p['x']), 'z': float(p['y'])})
+                nums.append(i)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (pos, nums) if len(pos) >= 2 else None
+
+
+def _meta_raw(detail):
+    return str(((detail or {}).get('gameSettings') or {}).get('mapmetadata_startpos') or '')
+
+
+def game_spots(detail):
+    """The start positions BAR showed in this game (for its number of teams and players per team),
+    or None (older games, or no list for this lobby size)."""
+    data = _decode_meta(_meta_raw(detail))
+    if not data:
+        return None
+    sizes = [len(players_of(t) + ais_of(t)) for t in detail.get('AllyTeams') or []]
+    sizes = [n for n in sizes if n]
+    if not sizes:
+        return None
+    for cfg in data['team']:
+        if isinstance(cfg, dict) and cfg.get('teamCount') == len(sizes) and cfg.get('playersPerTeam') == max(sizes):
+            return _meta_config_spots(data, cfg)
+    return None
+
+
+def _map_meta_spots(fn):
+    """The map's start positions from BAR's list (biggest two-team lobby), if a game on it was seen."""
+    data = _decode_meta(_map_meta.get(fn))
+    if not data:
+        return None
+    cfgs = [c for c in data['team'] if isinstance(c, dict) and isinstance(c.get('playersPerTeam'), int)]
+    cfgs.sort(key=lambda c: (c.get('teamCount') == 2, c['playersPerTeam']), reverse=True)
+    for cfg in cfgs:
+        r = _meta_config_spots(data, cfg)
+        if r and len(r[0]) >= 4:
+            return r
+    return None
+
+
+def _note_meta(detail):
+    """Remember the map's start position option (newest game wins). True if it changed."""
+    fn = ((detail or {}).get('Map') or {}).get('fileName')
+    raw = _meta_raw(detail)
+    if fn and raw and _map_meta.get(fn) != raw and _decode_meta(raw):
+        _map_meta[fn] = raw
+        return True
+    return False
 
 
 SMALL_GAME = 8      # lobbies with up to this many players show only the spots such lobbies use
@@ -683,6 +772,8 @@ def record_starts(gid, detail):
     with _spot_lock:
         if _spot_points is not None and _add_starts(_spot_points, gid, detail):
             _spot_dirty = True
+        if _spot_points is not None and _note_meta(detail):
+            _spot_dirty = True
 
 
 def load_start_points():
@@ -696,18 +787,35 @@ def load_start_points():
         found = isinstance(store, dict)
     except (OSError, ValueError):
         pass
-    if not found:
-        store = {}
+    meta, meta_found = {}, False
+    try:
+        with open(MAP_META_FILE, encoding='utf-8') as fh:
+            meta = json.load(fh)
+        meta_found = isinstance(meta, dict)
+    except (OSError, ValueError):
+        pass
+    if not meta_found:
+        meta = {}
+    if not found or not meta_found:
+        if not found:
+            store = {}
         try:
             names = os.listdir(DETAIL_CACHE_DIR)
         except OSError:
             names = []
+        newest = {}
         for name in names:
             if name.endswith('.json'):
                 try:
                     with open(os.path.join(DETAIL_CACHE_DIR, name), encoding='utf-8') as fh:
                         d = json.load(fh)
-                    _add_starts(store, name[:-5], d.get('data', d) if isinstance(d, dict) else None)
+                    d = d.get('data', d) if isinstance(d, dict) else None
+                    if not found:
+                        _add_starts(store, name[:-5], d)
+                    fn, raw = ((d or {}).get('Map') or {}).get('fileName'), _meta_raw(d)
+                    if not meta_found and fn and raw and str(d.get('startTime')) >= newest.get(fn, ''):
+                        newest[fn] = str(d.get('startTime'))
+                        meta[fn] = raw
                 except (OSError, ValueError, AttributeError):
                     pass
     with _spot_lock:
@@ -715,7 +823,9 @@ def load_start_points():
             for fn, games in _spot_points.items():
                 store.setdefault(fn, {}).update(games)
         _spot_points = store
-        _spot_dirty = not found
+        for fn, raw in meta.items():
+            _map_meta.setdefault(fn, raw)          # games recorded meanwhile are newer
+        _spot_dirty = not found or not meta_found
         _learned.clear()
     save_start_points()
 
@@ -726,13 +836,15 @@ def save_start_points():
         if not _spot_dirty or _spot_points is None:
             return
         data = json.dumps(_spot_points, separators=(',', ':'))
+        meta = json.dumps(_map_meta, separators=(',', ':'))
         _spot_dirty = False
     try:
         os.makedirs(APP_DIR, exist_ok=True)
-        tmp = START_POINTS_FILE + '.part'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            fh.write(data)
-        os.replace(tmp, START_POINTS_FILE)
+        for path, text in ((START_POINTS_FILE, data), (MAP_META_FILE, meta)):
+            tmp = path + '.part'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                fh.write(text)
+            os.replace(tmp, path)
     except OSError:
         pass
 
@@ -1154,6 +1266,7 @@ def parse_local_replay(path, map_pos=None):
         'preset': preset,
         'Map': mp,
         'AllyTeams': ally_teams,
+        'gameSettings': {'mapmetadata_startpos': (subs.get('modoptions') or {}).get('mapmetadata_startpos') or ''},
     }
 
 
