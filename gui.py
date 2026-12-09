@@ -1122,6 +1122,7 @@ class MainWindow(QMainWindow):
         self.bar_seen = True           # BAR (spring) was running at the last check (unknown at first)
         self.bar_future = None
         self.bg_next_look = 0.0        # when to look for the next replay to prepare
+        self.bg_next = None            # looking for it (may download a full recording): a future
         self.worker = None
         self.worker_item = None
         self.prep_progress = core.Progress()
@@ -1755,11 +1756,21 @@ class MainWindow(QMainWindow):
             return
         if not self.rewind_bg_allowed() or time.monotonic() < self.bg_next_look:
             return
-        self.bg_next_look = time.monotonic() + 30     # look again in 30 s when nothing is to do
-        _, avail = core.memory_gb()
-        if avail is not None and avail < core.REWIND_BG_MIN_FREE_GB:
+        if self.bg_next is None:
+            _, avail = core.memory_gb()
+            if avail is not None and avail < core.REWIND_BG_MIN_FREE_GB:
+                self.bg_next_look = time.monotonic() + 30
+                return
+            self.bg_next = POOL.submit(core.rewind_bg_next)
             return
-        replay = core.rewind_bg_next()
+        if not self.bg_next.done():
+            return
+        future, self.bg_next = self.bg_next, None
+        self.bg_next_look = time.monotonic() + 30     # look again in 30 s when nothing is to do
+        try:
+            replay = future.result()
+        except Exception:
+            replay = None
         if not replay:
             return
         log = os.path.join(core.REWIND_OUT, 'background.log')

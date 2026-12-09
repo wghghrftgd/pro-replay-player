@@ -1403,13 +1403,24 @@ def newest_replays(n=REWIND_BG_COUNT):
 
 
 def rewind_bg_next():
-    """The next of the newest replays that still needs preparing (its engine installed), or None."""
+    """The next of the newest replays that still needs preparing (its engine installed), or None. A
+    recording that stopped before the game began is replaced by the server's full one (downloaded).
+    Runs in a thread: it may download."""
     failed = _rewind_failed()
     for replay in newest_replays():
         if rewind_ready(replay) or os.path.basename(replay) in failed:
             continue
-        if find_engine(replay_engine_version(replay)):
-            return replay
+        try:
+            full = complete_replay(replay)
+        except Exception:
+            continue                    # no connection: asked again later
+        if not full:
+            mark_rewind_failed(replay)
+            continue
+        if full != replay and (rewind_ready(full) or os.path.basename(full) in failed):
+            continue
+        if find_engine(replay_engine_version(full)):
+            return full
     return None
 
 
@@ -1780,6 +1791,57 @@ def download_content(game, mapname, say, engine_dir=None):
         say(f'Note: map or game version could not be downloaded (code {code}).')
 
 
+def replay_has_frames(path):
+    """Whether a recording holds the game itself. BAR writes the length into the header only when the
+    game ends normally; without it the stream is searched for a frame (keyframe or new frame packet)."""
+    if replay_length_seconds(path) > 0:
+        return True
+    try:
+        with gzip.open(path, 'rb') as f:
+            b = f.read()
+        head = struct.unpack_from('<i', b, 20)[0]
+        i = head + struct.unpack_from('<i', b, 304)[0]
+        while i + 8 <= len(b):
+            size = struct.unpack_from('<I', b, i + 4)[0]
+            i += 8
+            if size and i < len(b) and b[i] in (1, 2):      # NETMSG_KEYFRAME, NETMSG_NEWFRAME
+                return True
+            i += size
+    except (OSError, EOFError, struct.error, gzip.BadGzipFile, zlib.error):
+        pass
+    return False
+
+
+_complete = {}      # recording without the game -> the server's full one (None: it has none), this session
+
+
+def complete_replay(path, say=None):
+    """`path`, or, when that recording stopped before the game began (BAR closed in the lobby, a crash),
+    the server's full recording of the same game, downloaded next to it. None when there is none;
+    raises when the server cannot be asked."""
+    if path in _complete and (_complete[path] is None or os.path.isfile(_complete[path])):
+        return _complete[path]
+    if replay_has_frames(path):
+        return path
+    gid = replay_game_id(path)
+    if not gid:
+        return None
+    d = http_json(f'{API}/replays/{gid}')
+    name = d.get('fileName') if d.get('durationMs') else None
+    if not name:
+        _complete[path] = None
+        return None
+    full = os.path.join(os.path.dirname(path) or Paths.demos, name)
+    if not os.path.isfile(full):
+        text = 'This recording stopped before the game began: downloading the full one'
+        if say:
+            say(text + '…', step=1)
+        download_file(DEMO_STORE + q(name), full,
+                      say.bytes(text, 1) if say is not None and hasattr(say, 'bytes') else None)
+    _complete[path] = full if replay_has_frames(full) else None
+    return _complete[path]
+
+
 def prepare_replay(kind, value, say):
     """Makes a replay playable: downloads it (online), its engine, map and game version. Returns the file path."""
     replay = value
@@ -1797,6 +1859,12 @@ def prepare_replay(kind, value, say):
         say('Reading replay…', step=1)
     if not os.path.isfile(replay):
         raise RuntimeError(f'Replay file not found: {replay}')
+    if kind == 'local':
+        full = complete_replay(replay, say)
+        if not full:
+            raise RuntimeError('This recording stopped before the game began, and the BAR server has no '
+                               'full recording of this game.')
+        replay = full
     ver = replay_engine_version(replay)
     if not ver:
         raise RuntimeError('Could not read the engine version from the replay.')
