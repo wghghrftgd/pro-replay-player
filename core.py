@@ -16,6 +16,7 @@ import zlib
 
 IS_WIN = sys.platform.startswith('win')
 APP_NAME = 'PRO Replay Player'
+APP_VERSION = '1.7'     # shown in the window's bottom left corner; raise with every release
 API = 'https://api.bar-rts.com'
 DEMO_STORE = 'https://storage.uk.cloud.ovh.net/v1/AUTH_10286efc0d334efd917d476d7183232e/BAR/demos/'
 FIND_URL = 'https://files-cdn.beyondallreason.dev/find'
