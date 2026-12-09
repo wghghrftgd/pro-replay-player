@@ -48,6 +48,16 @@ the checkbox are not shown).
 - **Double-click or drag & drop** a replay that is ready, and it opens in Rewind. A replay that is not
   ready plays normally on double-click; on drag & drop the app asks whether to play it or Rewind it.
 
+### Sharing a replay with its Rewind file
+
+The prepared recording is a file of its own (`.curves`). Share it together with the replay, and the other
+person can Rewind at once, without preparing it:
+
+- **Find it:** select the replay and click **Rewind file**, or right-click the replay and choose
+  **Show Rewind file**. The folder opens with the file selected.
+- **Use it:** drop the replay (`.sdfz`) and its Rewind file (`.curves`) into the app together. The app keeps
+  the Rewind file and starts Rewind right away. (A Rewind file needs its replay; on its own it is refused.)
+
 ### The Rewind timeline (in game)
 
 A panel at the bottom, left of the player list, in the look of the seek widget:

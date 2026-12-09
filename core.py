@@ -1373,6 +1373,30 @@ def rewind_curves(replay):
     return os.path.join(REWIND_OUT, 'curves', os.path.splitext(os.path.basename(replay))[0] + '.curves')
 
 
+def import_rewind_file(curves, replay):
+    """Takes a shared Rewind file (.curves) for a replay; whether it is one. One already there is kept."""
+    try:
+        with open(curves, 'rb') as f:
+            if f.read(4) not in (b'BRCP', b'BRC1'):
+                return False
+    except OSError:
+        return False
+    if not rewind_ready(replay):
+        dst = rewind_curves(replay)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(curves, dst + '.part')
+        os.replace(dst + '.part', dst)
+    return True
+
+
+def show_in_folder(path):
+    """Opens the file manager at a file, the file selected where the system can."""
+    if os.name == 'nt':
+        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+    else:
+        subprocess.Popen(['xdg-open', os.path.dirname(path)])
+
+
 def rewind_ready(replay):
     """Whether a replay is already prepared for BAR-Rewind."""
     try:

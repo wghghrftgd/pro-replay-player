@@ -1049,7 +1049,7 @@ class MapPreview(QWidget):
 # ---------------------------------------------------------------- drop zone
 class DropZone(QLabel):
     def __init__(self, app):
-        super().__init__('Drop replays here\n(.sdfz)')
+        super().__init__('Drop replays here\n(.sdfz, and .curves Rewind files)')
         self.app = app
         self.setAlignment(Qt.AlignCenter)
         f = QFont(app.font())
@@ -1271,6 +1271,10 @@ class MainWindow(QMainWindow):
         self.btn_rewind.setToolTip('Play the replay in BAR-Rewind: jump anywhere and play it backwards.\n'
                                    'The first time, the replay is re-simulated once in the background\n'
                                    '(about a minute for 15 minutes of game).')
+        self.btn_rewind_file = button('Rewind file', 130)
+        self.btn_rewind_file.setToolTip("Shows the selected replay's Rewind file (.curves) in its folder.\n"
+                                        'Share it together with the replay (.sdfz): whoever drops both into\n'
+                                        'the app can Rewind at once, without preparing it.')
         bar_buttons = [self.btn_folder, self.btn_play]
         self.chk_rewind_bg = QCheckBox('Prepare Rewind in the background')
         self.chk_rewind_bg.setToolTip(
@@ -1280,9 +1284,11 @@ class MainWindow(QMainWindow):
             'Stops as soon as BAR or a replay is started.')
         self.chk_rewind_bg.setChecked(core.rewind_bg_enabled())
         if core.rewind_dir():
-            bar_buttons.insert(1, self.btn_rewind)
+            bar_buttons.insert(1, self.btn_rewind_file)
+            bar_buttons.insert(2, self.btn_rewind)
         else:
             self.btn_rewind.hide()
+            self.btn_rewind_file.hide()
             self.chk_rewind_bg.hide()
         bar = self._button_bar(bar_buttons)
         bar.insertWidget(0, self.chk_rewind_bg)
@@ -1391,6 +1397,9 @@ class MainWindow(QMainWindow):
         self.btn_rewind.clicked.connect(lambda: (flash(self.btn_rewind), self.play_selected_local(rewind=True)))
         self.list.itemDoubleClicked.connect(lambda *_: self.play_selected_auto())
         self.btn_folder.clicked.connect(self.open_folder)
+        self.btn_rewind_file.clicked.connect(self.show_rewind_file)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.list_menu)
         self.btn_search.clicked.connect(lambda: self.search(False))
         self.btn_more.clicked.connect(lambda: self.search(True))
         self.btn_download.clicked.connect(lambda: self.add_selected_online(False))
@@ -1611,8 +1620,11 @@ class MainWindow(QMainWindow):
         self.drop.hot = False
         self.drop.update()
         self.show_page('local')
+        dropped = [u.toLocalFile() for u in e.mimeData().urls()]
+        if not self.import_dropped_rewind_files(dropped):
+            return
         # replays prepared for Rewind open in Rewind; for the others it is asked
-        ready, paths = self.split_rewind_ready([u.toLocalFile() for u in e.mimeData().urls()])
+        ready, paths = self.split_rewind_ready(dropped)
         if ready:
             self.add_local_replays(ready, rewind=True)
             if not any(p and p.lower().endswith('.sdfz') for p in paths):
@@ -1631,6 +1643,57 @@ class MainWindow(QMainWindow):
                 return
             rewind = box.clickedButton() is b_rewind
         self.add_local_replays(paths, rewind=rewind)
+
+    def import_dropped_rewind_files(self, dropped):
+        """Rewind files (.curves) dropped together with their replays: kept for those replays. A file
+        pairs with the replay of the same name, or with the one replay if one of each was dropped."""
+        curves = [p for p in dropped if p and p.lower().endswith('.curves')]
+        if not curves:
+            return True
+        if not core.rewind_dir():
+            self.error('Rewind files (.curves) need the Windows version with Rewind.')
+            return False
+        replays = [p for p in dropped if p and p.lower().endswith('.sdfz')]
+        by_name = {os.path.splitext(os.path.basename(r))[0].lower(): r for r in replays}
+        unpaired, bad = [], []
+        for c in curves:
+            r = by_name.get(os.path.splitext(os.path.basename(c))[0].lower())
+            if r is None and len(curves) == 1 and len(replays) == 1:
+                r = replays[0]
+            if r is None:
+                unpaired.append(os.path.basename(c))
+            elif not core.import_rewind_file(c, r):
+                bad.append(os.path.basename(c))
+        if bad:
+            self.error('Not a Rewind file:\n' + '\n'.join(bad))
+        if unpaired:
+            self.error('Drop a Rewind file together with its replay (.sdfz):\n' + '\n'.join(unpaired))
+        self.refresh_rewind_marks()
+        return bool(replays)
+
+    def show_rewind_file(self):
+        sel = [it.data(0, ROLE).path for it in self.list.selectedItems()]
+        if not sel:
+            self.status.setText('Please select a replay first.')
+            return
+        ready = [p for p in sel if core.rewind_ready(p)]
+        if not ready:
+            self.status.setText('This replay has no Rewind file yet: Rewind it once to make one.')
+            return
+        core.show_in_folder(core.rewind_curves(ready[0]))
+
+    def list_menu(self, pos):
+        it = self.list.itemAt(pos)
+        if not it:
+            return
+        path = it.data(0, ROLE).path
+        m = QMenu(self.list)
+        m.addAction('Show replay file').triggered.connect(lambda: core.show_in_folder(path))
+        if core.rewind_dir():
+            a = m.addAction('Show Rewind file (to share it with the replay)')
+            a.setEnabled(core.rewind_ready(path))
+            a.triggered.connect(lambda: core.show_in_folder(core.rewind_curves(path)))
+        m.exec(self.list.viewport().mapToGlobal(pos))
 
     # ---------------------------------------------------------------- queues: preparing and playing
     def add_local_replays(self, paths, rewind=False):
