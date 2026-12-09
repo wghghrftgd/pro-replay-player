@@ -82,8 +82,9 @@ app shows a warning when you tick the box – you can still switch it on.
 
 BAR-Rewind is a separate program by LuEklund and contributors, licensed under the
 [GPL-2.0](https://github.com/LuEklund/BAR-Rewind/blob/main/LICENSE). PRO Replay Player ships it in the
-folder `bar-rewind` (with its license and a `SOURCE.md` naming its source) and only starts it. The copy
-shipped here is changed: packed recordings, a work folder of its own, pausing, and the timeline's look.
+folder `bar-rewind` (with its license and a `SOURCE.md`) and only starts it. The copy shipped here is
+changed: packed recordings, a work folder of its own, pausing, and the timeline's look. Its complete
+source code, with these changes, is attached to every release as `BAR-Rewind-source.zip`.
 
 
 Get the latest version from the [Releases](../../releases) page:
