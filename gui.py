@@ -1611,7 +1611,21 @@ class MainWindow(QMainWindow):
         self.drop.hot = False
         self.drop.update()
         self.show_page('local')
-        self.add_local_replays([u.toLocalFile() for u in e.mimeData().urls()])
+        paths = [u.toLocalFile() for u in e.mimeData().urls()]
+        rewind = False
+        if core.rewind_dir() and any(p and p.lower().endswith('.sdfz') for p in paths):
+            box = QMessageBox(self)
+            box.setWindowTitle('Play replay')
+            box.setText('Play the replay normally, or with Rewind (backwards and seeking in both directions)?')
+            b_play = box.addButton('Play', QMessageBox.AcceptRole)
+            b_rewind = box.addButton('Rewind', QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(b_play)
+            box.exec()
+            if box.clickedButton() not in (b_play, b_rewind):
+                return
+            rewind = box.clickedButton() is b_rewind
+        self.add_local_replays(paths, rewind=rewind)
 
     # ---------------------------------------------------------------- queues: preparing and playing
     def add_local_replays(self, paths, rewind=False):
@@ -1855,6 +1869,8 @@ class MainWindow(QMainWindow):
     def finish_rewind(self):
         st, code = self.rewind, self.running.returncode
         self.rewind = None
+        # BAR-Rewind's own BAR may still be loading: count BAR as running until a fresh check says not
+        self.bar_seen, self.bar_future = True, None
         if code:
             last = '\n'.join(list(st['lines'])[-4:])
             self.error(f"BAR-Rewind stopped:\n{st['name']}\n\n{last}")
