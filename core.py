@@ -1380,6 +1380,43 @@ def rewind_ready(replay):
         return False
 
 
+_ready_seen = {}    # curves file -> (mtime, ready)
+
+
+def rewind_ready_names():
+    """File names (without .sdfz) of the replays prepared for BAR-Rewind."""
+    d = os.path.join(REWIND_OUT, 'curves')
+    out = set()
+    try:
+        names = [n for n in os.listdir(d) if n.endswith('.curves')]
+    except OSError:
+        return out
+    for n in names:
+        f = os.path.join(d, n)
+        try:
+            mtime = os.path.getmtime(f)
+        except OSError:
+            continue
+        seen = _ready_seen.get(f)
+        if not seen or seen[0] != mtime:
+            try:
+                with open(f, 'rb') as fh:
+                    ok = fh.read(4) in (b'BRCP', b'BRC1')
+            except OSError:
+                ok = False
+            seen = _ready_seen[f] = (mtime, ok)
+        if seen[1]:
+            out.add(n[:-len('.curves')])
+    return out
+
+
+def rewind_name(replay):
+    """The name a replay is prepared under: its own, or that of the server's full recording that replaces
+    it (see complete_replay)."""
+    full = _complete.get(replay) or replay
+    return os.path.splitext(os.path.basename(full))[0]
+
+
 def _rewind_failed():
     return set((_read_text(REWIND_FAILED) or '').splitlines())
 

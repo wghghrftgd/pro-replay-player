@@ -91,6 +91,7 @@ LINE = QColor(62, 67, 77)
 CARD2 = QColor(40, 44, 52)      # team cards inside the preview
 PILL_WON = QColor(48, 112, 62)
 PILL_LOST = QColor(138, 52, 46)
+REWIND_BG = QColor(46, 104, 140)        # "↺ Rewind": prepared for BAR-Rewind
 
 STYLE = f"""
 QMainWindow, QWidget#central {{ background: {css(BG)}; }}
@@ -497,6 +498,32 @@ class ListDelegate(QStyledItemDelegate):
                 p.drawRoundedRect(pr, 9, 9)
                 p.setPen(fg_c)
                 p.drawText(pr.toRect(), Qt.AlignCenter, shown)
+            p.restore()
+            return
+        if key == 'map' and lv.kind == 'local' and tag is not None:
+            ready, busy = app.rewind_marks
+            name = core.rewind_name(tag.path)
+            mark = None
+            if name in busy:
+                pct = busy[name]
+                mark = ('↺ ' + (f'{pct} %' if pct is not None else 'preparing'), INPUT, MUTED)
+            elif name in ready:
+                mark = ('↺ Rewind', REWIND_BG, FG)
+            room = b.width() - 8
+            if mark:
+                mw = fm.horizontalAdvance(mark[0]) + 16
+                pr = QRectF(b.right() - mw - 6, b.y() + (b.height() - 18) / 2, mw, 18)
+                if pr.x() > b.x() + 60:
+                    p.setRenderHint(QPainter.Antialiasing)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(mark[1])
+                    p.drawRoundedRect(pr, 9, 9)
+                    p.setPen(mark[2])
+                    p.drawText(pr.toRect(), Qt.AlignCenter, mark[0])
+                    room = int(pr.x()) - b.x() - 12
+            p.setPen(FG)
+            p.drawText(QRect(b.x() + 6, b.y(), room, b.height()), flags,
+                       fm.elidedText(item.text(index.column()), Qt.ElideRight, room))
             p.restore()
             return
         if key not in ('players', 'result') or not teams:
@@ -1123,6 +1150,7 @@ class MainWindow(QMainWindow):
         self.bar_future = None
         self.bg_next_look = 0.0        # when to look for the next replay to prepare
         self.bg_next = None            # looking for it (may download a full recording): a future
+        self.rewind_marks = (set(), {})  # (names prepared for Rewind, {name: percent or None} being prepared)
         self.worker = None
         self.worker_item = None
         self.prep_progress = core.Progress()
@@ -1720,7 +1748,22 @@ class MainWindow(QMainWindow):
         busy = (self.running and self.running.poll() is None) or self.starting or self.play_queue
         return self.chk_rewind_bg.isChecked() and not busy and not self.bar_seen and bool(Paths.data)
 
+    def refresh_rewind_marks(self):
+        """The Rewind marks in the list: prepared replays, and the one being prepared with its progress."""
+        if not core.rewind_dir():
+            return
+        busy = {}
+        if self.rewind_bg:
+            busy[os.path.splitext(os.path.basename(self.rewind_bg['replay']))[0]] = self.rewind_bg['pct']
+        if self.rewind and not self.rewind['played']:
+            busy[self.rewind['name']] = self.rewind['pct']
+        marks = (core.rewind_ready_names(), busy)
+        if marks != self.rewind_marks:
+            self.rewind_marks = marks
+            self.list.viewport().update()
+
     def tick_rewind_bg(self):
+        self.refresh_rewind_marks()
         if not core.rewind_dir() or not (self.chk_rewind_bg.isChecked() or self.rewind_bg):
             return
         # whether BAR runs is asked in a thread (tasklist takes a moment); its answer is used next tick
