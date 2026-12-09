@@ -45,6 +45,8 @@ the checkbox are not shown).
 - **Stored losslessly packed**, about 25–120 MB per game (4–5 times smaller than BAR-Rewind's own files).
 - **Marks in the list:** replays that are ready show a blue **↺ Rewind** badge next to the map name;
   the one being prepared shows its progress (e.g. **↺ 43 %**).
+- **Double-click or drag & drop** a replay that is ready, and it opens in Rewind. A replay that is not
+  ready plays normally on double-click; on drag & drop the app asks whether to play it or Rewind it.
 
 ### The Rewind timeline (in game)
 

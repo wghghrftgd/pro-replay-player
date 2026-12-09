@@ -1389,7 +1389,7 @@ class MainWindow(QMainWindow):
         self.btn_play.clicked.connect(lambda: (flash(self.btn_play), self.play_selected_local()))
         self.chk_rewind_bg.toggled.connect(self.toggle_rewind_bg)
         self.btn_rewind.clicked.connect(lambda: (flash(self.btn_rewind), self.play_selected_local(rewind=True)))
-        self.list.itemDoubleClicked.connect(lambda *_: (flash(self.btn_play), self.play_selected_local()))
+        self.list.itemDoubleClicked.connect(lambda *_: self.play_selected_auto())
         self.btn_folder.clicked.connect(self.open_folder)
         self.btn_search.clicked.connect(lambda: self.search(False))
         self.btn_more.clicked.connect(lambda: self.search(True))
@@ -1611,7 +1611,12 @@ class MainWindow(QMainWindow):
         self.drop.hot = False
         self.drop.update()
         self.show_page('local')
-        paths = [u.toLocalFile() for u in e.mimeData().urls()]
+        # replays prepared for Rewind open in Rewind; for the others it is asked
+        ready, paths = self.split_rewind_ready([u.toLocalFile() for u in e.mimeData().urls()])
+        if ready:
+            self.add_local_replays(ready, rewind=True)
+            if not any(p and p.lower().endswith('.sdfz') for p in paths):
+                return
         rewind = False
         if core.rewind_dir() and any(p and p.lower().endswith('.sdfz') for p in paths):
             box = QMessageBox(self)
@@ -1898,6 +1903,23 @@ class MainWindow(QMainWindow):
 
     def play_selected_local(self, rewind=False):
         self.add_local_replays([it.data(0, ROLE).path for it in self.list.selectedItems()], rewind)
+
+    @staticmethod
+    def split_rewind_ready(paths):
+        """The replays already prepared for Rewind, and the others."""
+        if not core.rewind_dir():
+            return [], list(paths)
+        ready = [p for p in paths if p and core.rewind_ready(p)]
+        return ready, [p for p in paths if p not in ready]
+
+    def play_selected_auto(self):
+        """Double-click: replays prepared for Rewind open in Rewind, the others play normally."""
+        ready, other = self.split_rewind_ready([it.data(0, ROLE).path for it in self.list.selectedItems()])
+        flash(self.btn_rewind if ready and not other else self.btn_play)
+        if ready:
+            self.add_local_replays(ready, rewind=True)
+        if other:
+            self.add_local_replays(other)
 
     def add_selected_online(self, play):
         sel = self.results.selectedItems()
