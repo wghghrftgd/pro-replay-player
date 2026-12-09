@@ -44,7 +44,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 6      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 7      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -574,6 +574,8 @@ def start_pos(pl, team, mp):
     sp = pl.get('startPos')
     if not sp or not isinstance(sp.get('x'), (int, float)) or not isinstance(sp.get('z'), (int, float)):
         return None
+    if sp.get('final'):
+        return sp           # where BAR itself said the player spawned
     box = (team or {}).get('startBox') or {}
     W, H = ((mp or {}).get('width') or 0) * 512, ((mp or {}).get('height') or 0) * 512
     if W > 0 and H > 0 and all(isinstance(box.get(k), (int, float)) for k in ('left', 'top', 'right', 'bottom')):
@@ -885,38 +887,31 @@ def parse_local_replay(path, map_pos=None):
     # players during the start countdown, so read on until NETMSG_STARTPLAYING (id=4) with countdown 0.
     # Recordings of games that were left early have no game time in the header: then the length of
     # the recording (from the real start to the last packet) is used, so the whole stream is read.
-    # BAR refuses a start position outside the team's start box, but the packet is recorded anyway:
-    # the last one inside the box is where the player really started.
+    # Right after the start BAR also sends where every team really spawned (see _StartReader).
     mp = {'scriptName': top.get('mapname') or ''}
     enrich_map_info(mp, map_pos if map_pos is not None else load_map_positions())
     W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
-    clicks = []
+    reader = _StartReader()
     stream_sz = demo_sz if demo_sz > 0 else len(raw) - hdr_size - script_sz
-    started_at = last_t = None
+    last_t = None
     if stream_sz > 0:
         pos = hdr_size + script_sz
         end = min(len(raw), pos + stream_sz)
         while pos + 8 <= end:
+            if reader.done and game_t > 0:
+                break
             t, plen = struct.unpack_from('<fI', raw, pos)
             pos += 8
             if pos + plen > end:
                 break
             last_t = t
-            if plen > 0 and started_at is None:
-                mid = raw[pos]
-                if mid == 36 and plen >= 16:
-                    _m, _pnum, tnum, _ready, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
-                    x, z = round(x), round(z)       # the engine rounds start positions, then BAR checks them
-                    if x != 0 or z != 0:
-                        clicks.append((tnum, x, z))
-                elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
-                    started_at = t
-                    if game_t > 0:
-                        break
+            if plen > 0 and not reader.done:
+                reader.packet(t, raw, pos, plen)
             pos += plen
+    started_at = reader.started_at
     if game_t <= 0 and started_at is not None and last_t:
         game_t = int(max(0, last_t - started_at))
-    start_pos, moved_boxes = _real_starts(subs, clicks, W, H)
+    start_pos, moved_boxes = reader.result(subs, W, H)
 
     # Parse teams, allyteams, players, AIs
     teams_info = {}
@@ -1070,6 +1065,52 @@ def _box_dict(b):
     return {'left': b[0], 'top': b[1], 'right': b[2], 'bottom': b[3]}
 
 
+FINAL_STARTS_WAIT = 90      # seconds of game after the start in which BAR says where everyone spawned
+
+
+class _StartReader:
+    """Reads the start of a replay's demo stream, packet by packet: every start click (NETMSG_STARTPOS),
+    the start of the game (NETMSG_STARTPLAYING with countdown 0), and the message BAR's game sends right
+    after it (a NETMSG_LUAMSG 'startpos|team,x,y,z|...') with where every team really spawned, also players
+    BAR placed itself. That message is used where it exists (BAR since about August 2026); older replays
+    fall back to the last click BAR would have accepted."""
+
+    def __init__(self):
+        self.clicks, self.final, self.started_at, self.done = [], {}, None, False
+
+    def packet(self, t, raw, pos, plen):
+        mid = raw[pos]
+        if self.started_at is None:
+            if mid == 36 and plen >= 16:
+                _m, _pn, tnum, _rd, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
+                x, z = round(x), round(z)       # the engine rounds start positions, then BAR checks them
+                if x != 0 or z != 0:
+                    self.clicks.append((tnum, x, z))
+            elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
+                self.started_at = t
+        elif mid == 50:
+            i = raw.find(b'startpos|', pos, pos + plen)
+            if i >= 0:
+                for part in bytes(raw[i + 9:pos + plen]).decode('ascii', 'replace').split('|'):
+                    f = part.strip('\x00 ').split(',')
+                    try:
+                        if len(f) == 4:
+                            self.final[int(f[0])] = (round(float(f[1])), round(float(f[3])))
+                    except ValueError:
+                        pass
+                self.done = True
+        elif t > self.started_at + FINAL_STARTS_WAIT:
+            self.done = True
+
+    def result(self, subs, W, H):
+        """({team: {'x', 'z'(, 'final')}}, {ally team: moved box}), see _real_starts."""
+        fin = [(tnum, x, z) for tnum, (x, z) in self.final.items() if x > 0 and z > 0]
+        starts, moved = _real_starts(subs, self.clicks + fin, W, H)
+        for tnum, x, z in fin:
+            starts[tnum] = {'x': x, 'z': z, 'final': True}
+        return starts, moved
+
+
 def _real_starts(subs, clicks, W, H):
     """Where each team really started, from its start clicks [(team, x, z), ...] in order.
     BAR can shuffle the start boxes between the ally teams (modoption teamffa_start_boxes_shuffle); the
@@ -1125,16 +1166,16 @@ def _real_starts(subs, clicks, W, H):
 # The replay server keeps only the last start position each player clicked, also when BAR refused it.
 # Every click is in the replay file, right at its start: so the first few hundred KB of it are read
 # (not the whole file) to find the last click inside the box, where the player really started.
-REAL_STARTS_VERSION = 4     # raise when fetch_real_starts changes, so games are read again
+REAL_STARTS_VERSION = 5     # raise when fetch_real_starts changes, so games are read again
 
 
 def needs_real_starts(detail):
-    """Whether an online game has a start position BAR refused (and it was not looked up yet)."""
+    """Whether an online game has a player without a valid start position (and it was not looked up yet)."""
     if not detail or detail.get('_local') or detail.get('_realStarts') == REAL_STARTS_VERSION or not detail.get('fileName'):
         return False
     if detail.get('_realStarts'):
         return True         # read with an older version: read again
-    return any(pl.get('startPos') and not start_pos(pl, t, detail.get('Map'))
+    return any(not start_pos(pl, t, detail.get('Map'))      # refused, or never placed
                for t in detail.get('AllyTeams') or [] for pl in players_of(t) + ais_of(t))
 
 
@@ -1148,16 +1189,13 @@ def fetch_real_starts(detail, limit=4 << 20):
     W, H = (mp.get('width') or 0) * 512, (mp.get('height') or 0) * 512
     dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
     raw = bytearray()
-    subs, pos, clicks, read = None, None, [], 0
+    subs, pos, read, reader = None, None, 0, _StartReader()
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             while read < limit:
                 chunk = r.read(32768)
-                if not chunk:       # whole file read: a game stopped before it started
-                    if subs is None:
-                        return None
-                    starts, moved = _real_starts(subs, clicks, W, H)
-                    return {'starts': starts, 'boxes': moved}
+                if not chunk:       # whole file read (a short game, or one stopped before it started)
+                    break
                 read += len(chunk)
                 raw += dec.decompress(chunk)
                 if subs is None:
@@ -1171,25 +1209,25 @@ def fetch_real_starts(detail, limit=4 << 20):
                         continue
                     _top, subs = _parse_tdf_game(bytes(raw[hdr:hdr + script_sz]).decode('utf-8', 'replace'))
                     pos = hdr + script_sz
-                while pos + 8 <= len(raw):
-                    _t, plen = struct.unpack_from('<fI', raw, pos)
+                while pos + 8 <= len(raw) and not reader.done:
+                    t, plen = struct.unpack_from('<fI', raw, pos)
                     if pos + 8 + plen > len(raw):
                         break
                     pos += 8
                     if plen:
-                        mid = raw[pos]
-                        if mid == 36 and plen >= 16:
-                            _m, _pn, tnum, _rd, x, _y, z = struct.unpack_from('<BBBBfff', raw, pos)
-                            x, z = round(x), round(z)       # rounded by the engine before BAR checks
-                            if x != 0 or z != 0:
-                                clicks.append((tnum, x, z))
-                        elif mid == 4 and (plen < 5 or struct.unpack_from('<I', raw, pos + 1)[0] == 0):
-                            starts, moved = _real_starts(subs, clicks, W, H)
-                            return {'starts': starts, 'boxes': moved}
+                        reader.packet(t, raw, pos, plen)
                     pos += plen
+                if reader.done:
+                    break
+                if len(raw) > (2 << 20) and pos:            # keep only what is not read yet
+                    del raw[:pos]
+                    pos = 0
     except (OSError, ValueError, zlib.error, struct.error):
         return None
-    return None
+    if subs is None:
+        return None
+    starts, moved = reader.result(subs, W, H)
+    return {'starts': starts, 'boxes': moved}
 
 
 def apply_real_starts(detail, starts):
@@ -1202,7 +1240,7 @@ def apply_real_starts(detail, starts):
             t['startBox'] = _box_dict(b)        # BAR gave this team another start box
         for pl in players_of(t) + ais_of(t):
             real = starts.get(pl.get('teamId'))
-            if real and not start_pos(pl, t, detail.get('Map')):
+            if real and (real.get('final') or not start_pos(pl, t, detail.get('Map'))):
                 pl['startPos'] = dict(real)     # also players an older version left without one
             elif pl.get('startPos') and not start_pos(pl, t, detail.get('Map')):
                 pl['startPos'] = None           # never placed inside the box: BAR placed them itself
