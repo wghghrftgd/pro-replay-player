@@ -19,10 +19,72 @@ A replay browser and player for [Beyond All Reason](https://www.beyondallreason.
   (with a progress bar, also in the Windows taskbar).
 - **Seek in replays** – an in-game timeline-widget to jump forward to any point of the replay.
   Ctrl + drag moves it, Ctrl + mouse wheel resizes it.
+- **Rewind** – play a replay backwards and jump anywhere, forward and back, with
+  [BAR-Rewind](https://github.com/LuEklund/BAR-Rewind). Optionally prepared in the background.
+  See [Rewind](#rewind) below.
+- **Incomplete recordings** – if your recording stopped before the game began (BAR closed in the lobby,
+  a crash), Play uses the BAR server's full recording of the same game instead (downloaded automatically).
 - **Leaves your BAR setup alone** – settings that older engines change are backed up before
   a replay and restored afterwards. The timeline widget only exists while the replay runs.
 
-## Download
+## Rewind
+
+The **Rewind** button (My Replays) plays the selected replay in BAR-Rewind: you can play it backwards,
+at any speed, and jump to any point – also back in time, which normal BAR replays cannot do.
+
+**How it works:** BAR cannot run a replay backwards. So the replay is first re-simulated once, invisibly,
+at full speed, and everything that happens (units, shots, terrain, economy, …) is recorded. BAR-Rewind
+then plays that recording in BAR, forwards or backwards. The recording is kept, so the next Rewind of the
+same replay starts at once.
+
+Rewind is part of the Windows version; the Linux package does not include it yet (there the button and
+the checkbox are not shown).
+
+- **The first time takes a while:** about 1.5 minutes for a 15 minute game on a fast PC, longer on slower
+  PCs. The progress is shown in the status line.
+- **Stored losslessly packed**, about 25–120 MB per game (4–5 times smaller than BAR-Rewind's own files).
+- **Marks in the list:** replays that are ready show a blue **↺ Rewind** badge next to the map name;
+  the one being prepared shows its progress (e.g. **↺ 43 %**).
+
+### The Rewind timeline (in game)
+
+A panel at the bottom, left of the player list, in the look of the seek widget:
+
+- **Speed buttons:** `||` pause/play, `-4x` `-2x` `-1x` backwards, `0.5x` … `20x` forwards.
+  The current speed is orange.
+- **Timeline:** click or drag anywhere to jump there (forward and back). The time under the mouse is shown.
+- **Keys:** `Space` play/pause, `R` reverse direction; with the mouse over the timeline:
+  `Left` / `Right` 10 seconds back / ahead, `Up` / `Down` double / halve the speed.
+- **Ctrl + drag** moves it, **Ctrl + mouse wheel** resizes it (remembered).
+
+### "Prepare Rewind in the background" (checkbox)
+
+Off by default. When ticked, the app prepares your **10 newest replays** for Rewind ahead of time, so
+Rewind starts at once:
+
+- **One replay at a time**, at the **lowest CPU priority** – any other program gets the CPU first.
+- **Only while BAR is closed** and at least **6 GB of memory are free**.
+- **Paused, not lost:** when you start BAR or a replay, the preparation is frozen (it uses no CPU then and
+  keeps its progress) and goes on where it stopped when BAR is closed again. It is stopped instead if
+  you untick the box, start a Rewind yourself, close the app, or less than 2 GB of memory are left.
+- **Never touches your BAR folder:** it runs BAR in a folder of its own and only reads maps and games
+  from BAR's folder.
+- **Skipped:** recordings that only contain the lobby (the game never started in them), and replays whose
+  engine is not installed.
+- **Disk space:** prepared replays are kept up to 2 GB; above that the oldest are deleted (never those of
+  the 10 newest replays).
+
+**What it costs** (measured: 15 minute 8v8 on a fast PC): about 2 CPU cores, up to 4–5 GB of memory and
+about 1 GB of temporary files for 1.5 minutes per replay. On a PC with **less than 16 GB of memory** the
+app shows a warning when you tick the box – you can still switch it on.
+
+### BAR-Rewind
+
+BAR-Rewind is a separate program by LuEklund and contributors, licensed under the
+[GPL-2.0](https://github.com/LuEklund/BAR-Rewind/blob/main/LICENSE). PRO Replay Player ships it in the
+folder `bar-rewind` (with its license and a `SOURCE.md` naming its source) and only starts it. The copy
+shipped here is changed: packed recordings, a work folder of its own, pausing, and the timeline's look.
+
 
 Get the latest version from the [Releases](../../releases) page:
 
@@ -56,6 +118,9 @@ Build the Windows exe (needs `pip install pyinstaller`): run `build-windows.ps1`
 
 - Windows: `%LOCALAPPDATA%\BAR-ReplayPlayer`
 - Linux: `~/.local/share/pro-replay-player`
+
+In there, `rewind\curves` holds the replays prepared for Rewind (delete it to free the space; they are
+made again when needed), `rewind\work` is BAR-Rewind's own BAR folder, and `bar-rewind` its program.
 
 ## Notes
 
