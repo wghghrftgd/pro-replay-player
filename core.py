@@ -1253,6 +1253,7 @@ def apply_real_starts(detail, starts):
 # folder 'bar-rewind' next to this one with its license and source. This app only starts it: it plays
 # a replay backwards and lets you jump anywhere, after re-simulating it once in the background.
 REWIND_OUT = os.path.join(APP_DIR, 'rewind')        # its parsed replays (.curves) and logs
+REWIND_WORK = os.path.join(REWIND_OUT, 'work')      # BAR write folder for re-simulating (BAR's own stays untouched)
 
 
 def rewind_dir():
@@ -1305,6 +1306,7 @@ def rewind_command(replay, action='replay'):
 
 def rewind_env():
     return {**os.environ, 'BAR_REWIND_DATA': Paths.data or '', 'BAR_REWIND_OUT': REWIND_OUT,
+            'BAR_REWIND_WORK': REWIND_WORK,
             'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}
 
 
@@ -1440,24 +1442,17 @@ def newest_replays(n=REWIND_BG_COUNT):
 
 
 def rewind_bg_next():
-    """The next of the newest replays that still needs preparing (its engine installed), or None. A
-    recording that stopped before the game began is replaced by the server's full one (downloaded).
-    Runs in a thread: it may download."""
+    """The next of the newest replays that still needs preparing (its engine installed), or None.
+    Recordings that stopped before the game began (only the lobby) are skipped."""
     failed = _rewind_failed()
     for replay in newest_replays():
         if rewind_ready(replay) or os.path.basename(replay) in failed:
             continue
-        try:
-            full = complete_replay(replay)
-        except Exception:
-            continue                    # no connection: asked again later
-        if not full:
+        if not replay_has_frames(replay):
             mark_rewind_failed(replay)
             continue
-        if full != replay and (rewind_ready(full) or os.path.basename(full) in failed):
-            continue
-        if find_engine(replay_engine_version(full)):
-            return full
+        if find_engine(replay_engine_version(replay)):
+            return replay
     return None
 
 
@@ -1494,10 +1489,79 @@ def stop_rewind_bg(proc):
     cleanup_rewind_files()
 
 
+def _process_tree(pid):
+    """`pid` and all processes started below it."""
+    children = {}
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+
+            class PE(ctypes.Structure):
+                _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD),
+                            ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', wintypes.DWORD),
+                            ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD),
+                            ('pcPriClassBase', ctypes.c_long), ('dwFlags', wintypes.DWORD),
+                            ('szExeFile', ctypes.c_char * 260)]
+            k = ctypes.windll.kernel32
+            k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            snap = k.CreateToolhelp32Snapshot(0x2, 0)       # TH32CS_SNAPPROCESS
+            e = PE()
+            e.dwSize = ctypes.sizeof(PE)
+            ok = k.Process32First(snap, ctypes.byref(e))
+            while ok:
+                children.setdefault(e.th32ParentProcessID, []).append(e.th32ProcessID)
+                ok = k.Process32Next(snap, ctypes.byref(e))
+            k.CloseHandle(snap)
+        else:
+            for d in os.listdir('/proc'):
+                if d.isdigit():
+                    try:
+                        with open(f'/proc/{d}/stat', encoding='utf-8', errors='replace') as f:
+                            ppid = int(f.read().rsplit(')', 1)[1].split()[1])
+                        children.setdefault(ppid, []).append(int(d))
+                    except (OSError, ValueError, IndexError):
+                        pass
+    except (OSError, AttributeError):
+        pass
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        if p in out:
+            continue
+        out.append(p)
+        todo += children.get(p, [])
+    return out
+
+
+def freeze_rewind_bg(proc, frozen):
+    """Freezes (True) or thaws (False) a background re-simulation with its engine: frozen it takes no
+    CPU and keeps its progress, but keeps its memory."""
+    tree = _process_tree(proc.pid)
+    if IS_WIN:
+        import ctypes
+        nt, k = ctypes.windll.ntdll, ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        for pid in tree:
+            h = k.OpenProcess(0x0800, False, pid)          # PROCESS_SUSPEND_RESUME
+            if h:
+                (nt.NtSuspendProcess if frozen else nt.NtResumeProcess)(ctypes.c_void_p(h))
+                k.CloseHandle(ctypes.c_void_p(h))
+    else:
+        import signal
+        for pid in tree:
+            try:
+                os.kill(pid, signal.SIGSTOP if frozen else signal.SIGCONT)
+            except OSError:
+                pass
+
+
 def cleanup_rewind_files():
-    data = Paths.data
     names = []
-    if data:
+    # its own write folder, and BAR's (where versions before it left them)
+    for data in (REWIND_WORK, Paths.data):
+        if not data:
+            continue
         names += [os.path.join(data, 'LuaUI', 'Widgets', n) for n in ('dump_replay.lua', 'dump_replay_eco.lua')]
         names += [os.path.join(data, 'LuaUI', 'Config', n) for n in
                   ('bardump.request', 'bardump.jsonl', 'bardump.bin', 'bardump_eco.bin', 'bardump_view.bin')]

@@ -91,6 +91,7 @@ LINE = QColor(62, 67, 77)
 CARD2 = QColor(40, 44, 52)      # team cards inside the preview
 PILL_WON = QColor(48, 112, 62)
 PILL_LOST = QColor(138, 52, 46)
+REWIND_FREE_KEEP_GB = 2                 # free memory below this: a paused preparation is stopped
 REWIND_BG = QColor(46, 104, 140)        # "↺ Rewind": prepared for BAR-Rewind
 
 STYLE = f"""
@@ -1558,7 +1559,8 @@ class MainWindow(QMainWindow):
             extra.append(f'{waiting} queued')
         if self.rewind_bg:
             bg = self.rewind_bg
-            extra.append(f"Preparing Rewind in the background: {bg['name']}"
+            extra.append(('Rewind preparation paused while BAR runs: ' if bg['frozen'] else
+                          'Preparing Rewind in the background: ') + bg['name']
                          + (f" ({bg['pct']} %)" if bg['pct'] is not None else ''))
         if self.search_future:
             pr = self.search_progress
@@ -1652,7 +1654,12 @@ class MainWindow(QMainWindow):
         if not self.play_queue:
             return
         replay, rewind = self.play_queue.popleft()
-        self.cancel_rewind_bg()         # BAR is about to start: the background work must not touch it
+        # BAR is about to start: the background work is frozen (Rewind re-simulates in the same work
+        # folder itself, so then it is stopped)
+        if rewind:
+            self.cancel_rewind_bg()
+        else:
+            self.freeze_bg(True)
         if not core.find_engine(core.replay_engine_version(replay)):
             self.error(f'The engine for {os.path.basename(replay)} is missing.')
             return
@@ -1744,9 +1751,24 @@ class MainWindow(QMainWindow):
             core.stop_rewind_bg(bg['proc'])
             self.bg_next_look = time.monotonic() + 30
 
+    def freeze_bg(self, frozen):
+        bg = self.rewind_bg
+        if bg and bg['frozen'] != frozen and bg['proc'].poll() is None:
+            core.freeze_rewind_bg(bg['proc'], frozen)
+            bg['frozen'] = frozen
+            self.update_status()
+
     def rewind_bg_allowed(self):
         busy = (self.running and self.running.poll() is None) or self.starting or self.play_queue
         return self.chk_rewind_bg.isChecked() and not busy and not self.bar_seen and bool(Paths.data)
+
+    def rewind_bg_must_stop(self):
+        """Not only frozen but stopped: switched off, a Rewind of its own (same work folder), or so little
+        memory left that the frozen engine's should go back to the game."""
+        if not self.chk_rewind_bg.isChecked() or self.rewind or any(r for _, r in self.play_queue):
+            return True
+        _, avail = core.memory_gb()
+        return avail is not None and avail < REWIND_FREE_KEEP_GB
 
     def refresh_rewind_marks(self):
         """The Rewind marks in the list: prepared replays, and the one being prepared with its progress."""
@@ -1786,9 +1808,13 @@ class MainWindow(QMainWindow):
                     core.cleanup_rewind_files()
                 self.update_status()
             elif not self.rewind_bg_allowed():
-                self.cancel_rewind_bg()
-                self.update_status()
+                if self.rewind_bg_must_stop():
+                    self.cancel_rewind_bg()
+                    self.update_status()
+                else:
+                    self.freeze_bg(True)            # BAR runs: paused, goes on afterwards
             else:
+                self.freeze_bg(False)
                 try:
                     with open(bg['log'], encoding='utf-8', errors='replace') as f:
                         lines = [x.strip() for x in f.read().splitlines() if x.strip()]
@@ -1822,7 +1848,7 @@ class MainWindow(QMainWindow):
         except OSError:
             proc = None
         if proc:
-            self.rewind_bg = {'proc': proc, 'replay': replay, 'log': log, 'pct': None,
+            self.rewind_bg = {'proc': proc, 'replay': replay, 'log': log, 'pct': None, 'frozen': False,
                               'name': os.path.splitext(os.path.basename(replay))[0]}
             self.update_status()
 
