@@ -1248,6 +1248,74 @@ def apply_real_starts(detail, starts):
     return detail
 
 
+# ---------------------------------------------------------------- BAR-Rewind
+# BAR-Rewind (https://github.com/LuEklund/BAR-Rewind, GPL-2.0) is a program of its own, shipped in the
+# folder 'bar-rewind' next to this one with its license and source. This app only starts it: it plays
+# a replay backwards and lets you jump anywhere, after re-simulating it once in the background.
+REWIND_OUT = os.path.join(APP_DIR, 'rewind')        # its parsed replays (.curves) and logs
+
+
+def rewind_dir():
+    """The BAR-Rewind folder, or None when it is not there. The one inside the program file is copied
+    next to the app's settings first (and again when it changed), so it keeps running when the app is
+    closed: the program file's own folder is removed then."""
+    if os.environ.get('BAR_REWIND_DIR'):
+        d = os.environ['BAR_REWIND_DIR']
+        return d if os.path.isfile(os.path.join(d, 'LICENSE')) else None
+    src = resource_path('bar-rewind')
+    if not os.path.isfile(os.path.join(src, 'LICENSE')):
+        return None
+    if not getattr(sys, 'frozen', False):
+        return src
+    dst = os.path.join(APP_DIR, 'bar-rewind')
+    stamp = os.path.join(dst, '.copied-from')
+    want = f'{APP_VERSION} {os.path.getsize(sys.executable)}'
+    try:
+        if _read_text(stamp) != want:
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            with open(stamp, 'w', encoding='utf-8') as f:
+                f.write(want)
+        return dst
+    except OSError:
+        return src
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def rewind_command(replay):
+    """The command that re-simulates a replay once (cached) and plays it in BAR-Rewind, or None."""
+    d = rewind_dir()
+    if not d:
+        return None
+    if IS_WIN:
+        exe = os.path.join(d, 'bar-rewind-pipeline.exe')
+        return [exe, 'replay', replay] if os.path.isfile(exe) else None
+    script = os.path.join(d, 'tools', 'pipeline.py')
+    py = shutil.which('python3') if getattr(sys, 'frozen', False) else sys.executable
+    return [py, script, 'replay', replay] if py and os.path.isfile(script) else None
+
+
+def rewind_env():
+    return {**os.environ, 'BAR_REWIND_DATA': Paths.data or '', 'BAR_REWIND_OUT': REWIND_OUT,
+            'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}
+
+
+def rewind_progress(line):
+    """(percent or None, text) for a progress line of BAR-Rewind."""
+    m = re.search(r'(\d+):(\d\d) of (\d+):(\d\d) game time', line)
+    if m:
+        done, total = int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])
+        return (min(100, done * 100 // total) if total else None), line
+    return None, line
+
+
 # ---------------------------------------------------------------- your own BAR name
 def save_my_name(name):
     """Remember a name the user chose by hand. An empty name goes back to automatic detection."""

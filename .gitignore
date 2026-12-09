@@ -7,3 +7,6 @@ __pycache__/
 # local files
 error.log
 *.log
+
+# BAR-Rewind, built from ../bar-rewind (tools/dist_pro.py) and copied in for the build
+bar-rewind/

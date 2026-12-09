@@ -1116,7 +1116,8 @@ class MainWindow(QMainWindow):
         self.result_note = ''
         self.search_checked = 0
         self.prep_queue = deque()
-        self.play_queue = deque()
+        self.play_queue = deque()      # (replay file, in BAR-Rewind)
+        self.rewind = None             # BAR-Rewind running: {'name', 'text', 'pct', 'lines', 'played'}
         self.worker = None
         self.worker_item = None
         self.prep_progress = core.Progress()
@@ -1232,7 +1233,16 @@ class MainWindow(QMainWindow):
         pl.addWidget(self.split_local, 1)
         self.btn_play = button('Play', 130)
         self.btn_folder = button('Open folder', 130)
-        pl.addLayout(self._button_bar([self.btn_folder, self.btn_play]))
+        self.btn_rewind = button('Rewind', 130)
+        self.btn_rewind.setToolTip('Play the replay in BAR-Rewind: jump anywhere and play it backwards.\n'
+                                   'The first time, the replay is re-simulated once in the background\n'
+                                   '(about a minute for 15 minutes of game).')
+        bar_buttons = [self.btn_folder, self.btn_play]
+        if core.rewind_dir():
+            bar_buttons.insert(1, self.btn_rewind)
+        else:
+            self.btn_rewind.hide()
+        pl.addLayout(self._button_bar(bar_buttons))
         self.pages.addWidget(page)
 
         # ---------- page 2: Search Online
@@ -1333,6 +1343,7 @@ class MainWindow(QMainWindow):
 
         # events
         self.btn_play.clicked.connect(lambda: (flash(self.btn_play), self.play_selected_local()))
+        self.btn_rewind.clicked.connect(lambda: (flash(self.btn_rewind), self.play_selected_local(rewind=True)))
         self.list.itemDoubleClicked.connect(lambda *_: (flash(self.btn_play), self.play_selected_local()))
         self.btn_folder.clicked.connect(self.open_folder)
         self.btn_search.clicked.connect(lambda: self.search(False))
@@ -1485,11 +1496,18 @@ class MainWindow(QMainWindow):
             if st['detail']:
                 details.append(st['detail'])
             details.append(f"step {st['step']} of {core.Progress.STEPS}")
+        elif playing and self.rewind and not self.rewind['played']:
+            st = self.rewind
+            text, pct, busy = f"Rewind: preparing {st['name']}", st['pct'], True
+            details.append(st['text'])
         elif playing and self.starting:
             text, busy = f'Starting game: {self.running_name}', True
             details.append(f'step {core.Progress.STEPS} of {core.Progress.STEPS}')
         extra = []
-        if playing and not self.starting:
+        if playing and self.rewind:
+            if self.rewind['played']:
+                extra.append(f'Rewind: {self.running_name}')
+        elif playing and not self.starting:
             extra.append(f'Playing: {self.running_name}')
         waiting = len(self.prep_queue) + len(self.play_queue)
         if waiting:
@@ -1546,13 +1564,13 @@ class MainWindow(QMainWindow):
         self.add_local_replays([u.toLocalFile() for u in e.mimeData().urls()])
 
     # ---------------------------------------------------------------- queues: preparing and playing
-    def add_local_replays(self, paths):
+    def add_local_replays(self, paths, rewind=False):
         ok = [os.path.abspath(p) for p in paths if p and p.lower().endswith('.sdfz') and os.path.isfile(p)]
         if not ok:
             self.status.setText('No .sdfz file found.')
             return
         for p in ok:
-            self.add_prep({'kind': 'local', 'value': p, 'play': True,
+            self.add_prep({'kind': 'local', 'value': p, 'play': True, 'rewind': rewind,
                            'label': os.path.splitext(os.path.basename(p))[0]})
 
     def add_prep(self, item):
@@ -1574,7 +1592,7 @@ class MainWindow(QMainWindow):
         exc = f.exception()
         if exc is None:
             if item['play']:
-                self.play_queue.append(f.result())
+                self.play_queue.append((f.result(), item.get('rewind', False)))
             self.load_list()
         else:
             self.error(f"Could not prepare replay:\n{item['label']}\n\n{exc}")
@@ -1585,9 +1603,12 @@ class MainWindow(QMainWindow):
         self.running = None
         if not self.play_queue:
             return
-        replay = self.play_queue.popleft()
+        replay, rewind = self.play_queue.popleft()
         if not core.find_engine(core.replay_engine_version(replay)):
             self.error(f'The engine for {os.path.basename(replay)} is missing.')
+            return
+        if rewind:
+            self.start_rewind(replay)
             return
         try:
             # Its own background process: backs up the settings, plays, restores the settings
@@ -1603,6 +1624,54 @@ class MainWindow(QMainWindow):
         except OSError as ex:
             self.error(f'Failed to start:\n{ex}')
 
+    def start_rewind(self, replay):
+        """Starts BAR-Rewind (a program of its own) on a replay; its progress lines are read in a thread."""
+        cmd = core.rewind_command(replay)
+        if not cmd:
+            self.error('BAR-Rewind is not installed next to this program.')
+            return
+        # Its output goes to a file (not a pipe), so it carries on when this window is closed.
+        log = os.path.join(core.REWIND_OUT, 'pipeline.log')
+        try:
+            os.makedirs(core.REWIND_OUT, exist_ok=True)
+            kw = {'creationflags': core.NO_WINDOW} if core.IS_WIN else {'start_new_session': True}
+            with open(log, 'w', encoding='utf-8') as out:
+                proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        env=core.rewind_env(), **kw)
+        except OSError as ex:
+            self.error(f'Failed to start BAR-Rewind:\n{ex}')
+            return
+        state = {'name': os.path.splitext(os.path.basename(replay))[0], 'text': 'starting', 'pct': None,
+                 'lines': deque(maxlen=12), 'played': False}
+
+        def read():
+            with open(log, encoding='utf-8', errors='replace') as f:
+                while True:
+                    line = f.readline()
+                    if not line:
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.3)
+                        continue
+                    line = line.strip()
+                    if not line:
+                        continue
+                    state['lines'].append(line)
+                    if line in ('parsed', 'cached'):
+                        state['played'] = True
+                    else:
+                        state['pct'], state['text'] = core.rewind_progress(line)
+        threading.Thread(target=read, daemon=True).start()
+        self.running, self.rewind = proc, state
+        self.running_name = state['name']
+
+    def finish_rewind(self):
+        st, code = self.rewind, self.running.returncode
+        self.rewind = None
+        if code:
+            last = '\n'.join(list(st['lines'])[-4:])
+            self.error(f"BAR-Rewind stopped:\n{st['name']}\n\n{last}")
+
     def tick_queue(self):
         if QApplication.activeModalWidget():
             return
@@ -1610,6 +1679,8 @@ class MainWindow(QMainWindow):
             self.complete_prep()
             self.start_next_prep()
         if self.running and self.running.poll() is not None:
+            if self.rewind:
+                self.finish_rewind()
             self.running = None
         # "Starting game" ends when the seek widget reports in (or after 3 minutes, or when the game closed)
         if self.starting and (not self.running or os.path.isfile(self.started_file())
@@ -1622,8 +1693,8 @@ class MainWindow(QMainWindow):
     def started_file():
         return os.path.join(Paths.data, 'LuaUI', 'Config', 'bar_replay_seek_started.txt')
 
-    def play_selected_local(self):
-        self.add_local_replays([it.data(0, ROLE).path for it in self.list.selectedItems()])
+    def play_selected_local(self, rewind=False):
+        self.add_local_replays([it.data(0, ROLE).path for it in self.list.selectedItems()], rewind)
 
     def add_selected_online(self, play):
         sel = self.results.selectedItems()
