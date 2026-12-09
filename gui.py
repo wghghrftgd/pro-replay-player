@@ -1118,6 +1118,10 @@ class MainWindow(QMainWindow):
         self.prep_queue = deque()
         self.play_queue = deque()      # (replay file, in BAR-Rewind)
         self.rewind = None             # BAR-Rewind running: {'name', 'text', 'pct', 'lines', 'played'}
+        self.rewind_bg = None          # preparing in the background: {'proc', 'replay', 'log', 'name', 'pct'}
+        self.bar_seen = True           # BAR (spring) was running at the last check (unknown at first)
+        self.bar_future = None
+        self.bg_next_look = 0.0        # when to look for the next replay to prepare
         self.worker = None
         self.worker_item = None
         self.prep_progress = core.Progress()
@@ -1128,7 +1132,7 @@ class MainWindow(QMainWindow):
         self._build()
         self.setAcceptDrops(True)
 
-        for ms, fn in ((250, self.tick_queue),(150, self.tick_downloads), (700, self.tick_details)):
+        for ms, fn in ((250, self.tick_queue), (2000, self.tick_rewind_bg),(150, self.tick_downloads), (700, self.tick_details)):
             t = QTimer(self)
             t.timeout.connect(fn)
             t.start(ms)
@@ -1238,11 +1242,21 @@ class MainWindow(QMainWindow):
                                    'The first time, the replay is re-simulated once in the background\n'
                                    '(about a minute for 15 minutes of game).')
         bar_buttons = [self.btn_folder, self.btn_play]
+        self.chk_rewind_bg = QCheckBox('Prepare Rewind in the background')
+        self.chk_rewind_bg.setToolTip(
+            f'Prepares the {core.REWIND_BG_COUNT} newest replays for Rewind while BAR is closed, one at a time\n'
+            'and at the lowest priority, so Rewind starts at once.\n'
+            'Each takes a few minutes, about 2 CPU cores and up to 5 GB of memory.\n'
+            'Stops as soon as BAR or a replay is started.')
+        self.chk_rewind_bg.setChecked(core.rewind_bg_enabled())
         if core.rewind_dir():
             bar_buttons.insert(1, self.btn_rewind)
         else:
             self.btn_rewind.hide()
-        pl.addLayout(self._button_bar(bar_buttons))
+            self.chk_rewind_bg.hide()
+        bar = self._button_bar(bar_buttons)
+        bar.insertWidget(0, self.chk_rewind_bg)
+        pl.addLayout(bar)
         self.pages.addWidget(page)
 
         # ---------- page 2: Search Online
@@ -1343,6 +1357,7 @@ class MainWindow(QMainWindow):
 
         # events
         self.btn_play.clicked.connect(lambda: (flash(self.btn_play), self.play_selected_local()))
+        self.chk_rewind_bg.toggled.connect(self.toggle_rewind_bg)
         self.btn_rewind.clicked.connect(lambda: (flash(self.btn_rewind), self.play_selected_local(rewind=True)))
         self.list.itemDoubleClicked.connect(lambda *_: (flash(self.btn_play), self.play_selected_local()))
         self.btn_folder.clicked.connect(self.open_folder)
@@ -1512,6 +1527,10 @@ class MainWindow(QMainWindow):
         waiting = len(self.prep_queue) + len(self.play_queue)
         if waiting:
             extra.append(f'{waiting} queued')
+        if self.rewind_bg:
+            bg = self.rewind_bg
+            extra.append(f"Preparing Rewind in the background: {bg['name']}"
+                         + (f" ({bg['pct']} %)" if bg['pct'] is not None else ''))
         if self.search_future:
             pr = self.search_progress
             extra.append(f"Checking start positions … {pr['done']} / {pr['total']}" if self.search_spot and pr['total']
@@ -1604,6 +1623,7 @@ class MainWindow(QMainWindow):
         if not self.play_queue:
             return
         replay, rewind = self.play_queue.popleft()
+        self.cancel_rewind_bg()         # BAR is about to start: the background work must not touch it
         if not core.find_engine(core.replay_engine_version(replay)):
             self.error(f'The engine for {os.path.basename(replay)} is missing.')
             return
@@ -1664,6 +1684,93 @@ class MainWindow(QMainWindow):
         threading.Thread(target=read, daemon=True).start()
         self.running, self.rewind = proc, state
         self.running_name = state['name']
+
+    # ---------------------------------------------------------------- Rewind in the background
+    def toggle_rewind_bg(self, on):
+        if on:
+            total, _ = core.memory_gb()
+            if total is not None and total < core.REWIND_BG_WARN_RAM_GB - 0.5:
+                answer = QMessageBox.warning(
+                    self, core.APP_NAME,
+                    f'This PC has {total:.0f} GB of memory.\n\n'
+                    'Preparing a replay for Rewind uses up to 5 GB of memory and about 2 CPU cores for a few '
+                    'minutes. Other programs can get slow meanwhile.\n\n'
+                    'It only runs while BAR is closed, and stops when BAR or a replay is started.\n\n'
+                    'Switch it on anyway?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    self.chk_rewind_bg.blockSignals(True)
+                    self.chk_rewind_bg.setChecked(False)
+                    self.chk_rewind_bg.blockSignals(False)
+                    return
+        core.set_rewind_bg(on)
+        self.bg_next_look = 0.0
+        if not on:
+            self.cancel_rewind_bg()
+        self.update_status()
+
+    def cancel_rewind_bg(self):
+        bg, self.rewind_bg = self.rewind_bg, None
+        if bg:
+            core.stop_rewind_bg(bg['proc'])
+            self.bg_next_look = time.monotonic() + 30
+
+    def rewind_bg_allowed(self):
+        busy = (self.running and self.running.poll() is None) or self.starting or self.play_queue
+        return self.chk_rewind_bg.isChecked() and not busy and not self.bar_seen and bool(Paths.data)
+
+    def tick_rewind_bg(self):
+        if not core.rewind_dir() or not (self.chk_rewind_bg.isChecked() or self.rewind_bg):
+            return
+        # whether BAR runs is asked in a thread (tasklist takes a moment); its answer is used next tick
+        if self.bar_future is None or self.bar_future.done():
+            if self.bar_future is not None:
+                try:
+                    self.bar_seen = self.bar_future.result()
+                except Exception:
+                    self.bar_seen = True
+            import play
+            self.bar_future = POOL.submit(play._bar_running)
+        bg = self.rewind_bg
+        if bg:
+            if bg['proc'].poll() is not None:
+                self.rewind_bg = None
+                if bg['proc'].returncode == 0 and core.rewind_ready(bg['replay']):
+                    core.trim_rewind_cache()
+                else:
+                    core.mark_rewind_failed(bg['replay'])
+                    core.cleanup_rewind_files()
+                self.update_status()
+            elif not self.rewind_bg_allowed():
+                self.cancel_rewind_bg()
+                self.update_status()
+            else:
+                try:
+                    with open(bg['log'], encoding='utf-8', errors='replace') as f:
+                        lines = [x.strip() for x in f.read().splitlines() if x.strip()]
+                    if lines:
+                        bg['pct'] = core.rewind_progress(lines[-1])[0]
+                except OSError:
+                    pass
+            return
+        if not self.rewind_bg_allowed() or time.monotonic() < self.bg_next_look:
+            return
+        self.bg_next_look = time.monotonic() + 30     # look again in 30 s when nothing is to do
+        _, avail = core.memory_gb()
+        if avail is not None and avail < core.REWIND_BG_MIN_FREE_GB:
+            return
+        replay = core.rewind_bg_next()
+        if not replay:
+            return
+        log = os.path.join(core.REWIND_OUT, 'background.log')
+        try:
+            proc = core.start_rewind_bg(replay, log)
+        except OSError:
+            proc = None
+        if proc:
+            self.rewind_bg = {'proc': proc, 'replay': replay, 'log': log, 'pct': None,
+                              'name': os.path.splitext(os.path.basename(replay))[0]}
+            self.update_status()
 
     def finish_rewind(self):
         st, code = self.rewind, self.running.returncode
@@ -1871,6 +1978,7 @@ class MainWindow(QMainWindow):
         self._save_local_cache()
 
     def closeEvent(self, e):
+        self.cancel_rewind_bg()
         self._save_local_cache(force=True)
         core.save_map_meta()
         super().closeEvent(e)

@@ -1289,17 +1289,18 @@ def _read_text(path):
         return None
 
 
-def rewind_command(replay):
-    """The command that re-simulates a replay once (cached) and plays it in BAR-Rewind, or None."""
+def rewind_command(replay, action='replay'):
+    """The command that re-simulates a replay once (cached) and plays it in BAR-Rewind ('replay'), or
+    only re-simulates it ('parse'), or None."""
     d = rewind_dir()
     if not d:
         return None
     if IS_WIN:
         exe = os.path.join(d, 'bar-rewind-pipeline.exe')
-        return [exe, 'replay', replay] if os.path.isfile(exe) else None
+        return [exe, action, replay] if os.path.isfile(exe) else None
     script = os.path.join(d, 'tools', 'pipeline.py')
     py = shutil.which('python3') if getattr(sys, 'frozen', False) else sys.executable
-    return [py, script, 'replay', replay] if py and os.path.isfile(script) else None
+    return [py, script, action, replay] if py and os.path.isfile(script) else None
 
 
 def rewind_env():
@@ -1314,6 +1315,175 @@ def rewind_progress(line):
         done, total = int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])
         return (min(100, done * 100 // total) if total else None), line
     return None, line
+
+
+# ---------------------------------------------------------------- BAR-Rewind in the background
+# Optional (off by default): the newest replays are re-simulated while nothing else uses BAR, one at
+# a time and at the lowest CPU priority, so Rewind starts at once. Measured on a 15 minute 8v8: about
+# 2 CPU cores, up to 4-5 GB of memory and 1 GB of temporary files for 1.5 minutes (longer on slower PCs).
+REWIND_BG_CFG = os.path.join(APP_DIR, 'rewind_background.txt')
+REWIND_BG_COUNT = 10                    # the newest replays that are prepared
+REWIND_BG_MIN_FREE_GB = 6               # free memory needed to start one
+REWIND_BG_WARN_RAM_GB = 16              # less memory in the PC: a warning when it is switched on
+REWIND_CACHE_LIMIT = 2 << 30            # prepared replays kept (about 25-80 MB each)
+REWIND_FAILED = os.path.join(REWIND_OUT, 'failed.txt')
+IDLE_PRIORITY = 0x00000040              # IDLE_PRIORITY_CLASS: Windows runs it only when nothing else wants the CPU
+
+
+def rewind_bg_enabled():
+    return _read_text(REWIND_BG_CFG) == '1'
+
+
+def set_rewind_bg(on):
+    try:
+        with open(REWIND_BG_CFG, 'w', encoding='utf-8') as f:
+            f.write('1' if on else '0')
+    except OSError:
+        pass
+
+
+def memory_gb():
+    """(total, available) memory of this PC in GB, or (None, None)."""
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [('len', ctypes.c_ulong), ('load', ctypes.c_ulong), ('total', ctypes.c_ulonglong),
+                            ('avail', ctypes.c_ulonglong), ('tpage', ctypes.c_ulonglong), ('apage', ctypes.c_ulonglong),
+                            ('tvirt', ctypes.c_ulonglong), ('avirt', ctypes.c_ulonglong), ('aext', ctypes.c_ulonglong)]
+            m = MS()
+            m.len = ctypes.sizeof(MS)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return None, None
+            return m.total / 2 ** 30, m.avail / 2 ** 30
+        info = {}
+        with open('/proc/meminfo', encoding='utf-8') as f:
+            for line in f:
+                k, v = line.split(':', 1)
+                info[k] = int(v.split()[0]) * 1024
+        return info['MemTotal'] / 2 ** 30, info.get('MemAvailable', 0) / 2 ** 30
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None, None
+
+
+def rewind_curves(replay):
+    return os.path.join(REWIND_OUT, 'curves', os.path.splitext(os.path.basename(replay))[0] + '.curves')
+
+
+def rewind_ready(replay):
+    """Whether a replay is already prepared for BAR-Rewind."""
+    try:
+        with open(rewind_curves(replay), 'rb') as f:
+            return f.read(4) in (b'BRCP', b'BRC1')
+    except OSError:
+        return False
+
+
+def _rewind_failed():
+    return set((_read_text(REWIND_FAILED) or '').splitlines())
+
+
+def mark_rewind_failed(replay):
+    try:
+        os.makedirs(REWIND_OUT, exist_ok=True)
+        with open(REWIND_FAILED, 'a', encoding='utf-8') as f:
+            f.write(os.path.basename(replay) + '\n')
+    except OSError:
+        pass
+
+
+def newest_replays(n=REWIND_BG_COUNT):
+    try:
+        files = [os.path.join(Paths.demos, f) for f in os.listdir(Paths.demos) if f.lower().endswith('.sdfz')]
+    except (OSError, TypeError):
+        return []
+    files.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    return files[:n]
+
+
+def rewind_bg_next():
+    """The next of the newest replays that still needs preparing (its engine installed), or None."""
+    failed = _rewind_failed()
+    for replay in newest_replays():
+        if rewind_ready(replay) or os.path.basename(replay) in failed:
+            continue
+        if find_engine(replay_engine_version(replay)):
+            return replay
+    return None
+
+
+def start_rewind_bg(replay, log):
+    """Starts re-simulating `replay` at the lowest priority, output to `log`; the Popen, or None."""
+    cmd = rewind_command(replay, 'parse')
+    if not cmd:
+        return None
+    os.makedirs(REWIND_OUT, exist_ok=True)
+    if IS_WIN:
+        kw = {'creationflags': NO_WINDOW | IDLE_PRIORITY}
+    else:
+        kw = {'start_new_session': True, 'preexec_fn': lambda: os.nice(19)}
+    with open(log, 'w', encoding='utf-8') as out:
+        return subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                env=rewind_env(), **kw)
+
+
+def stop_rewind_bg(proc):
+    """Stops a background re-simulation with its engine, and removes what it left in BAR's folder:
+    the dump widget would otherwise record the next replay watched in BAR."""
+    try:
+        if proc.poll() is None:
+            if IS_WIN:
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True,
+                               timeout=20, creationflags=NO_WINDOW)
+            else:
+                # the engine runs in a session of its own: stop it by its parent first
+                subprocess.run(['pkill', '-9', '-P', str(proc.pid)], capture_output=True, timeout=20)
+                os.killpg(proc.pid, 9)
+            proc.wait(timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    cleanup_rewind_files()
+
+
+def cleanup_rewind_files():
+    data = Paths.data
+    names = []
+    if data:
+        names += [os.path.join(data, 'LuaUI', 'Widgets', n) for n in ('dump_replay.lua', 'dump_replay_eco.lua')]
+        names += [os.path.join(data, 'LuaUI', 'Config', n) for n in
+                  ('bardump.request', 'bardump.jsonl', 'bardump.bin', 'bardump_eco.bin', 'bardump_view.bin')]
+    d = os.path.join(REWIND_OUT, 'curves')
+    if os.path.isdir(d):
+        names += [os.path.join(d, n) for n in os.listdir(d) if not n.endswith('.curves')]
+    for n in names:
+        try:
+            os.remove(n)
+        except OSError:
+            pass
+
+
+def trim_rewind_cache():
+    """Deletes the oldest prepared replays above REWIND_CACHE_LIMIT, never those of the newest replays."""
+    d = os.path.join(REWIND_OUT, 'curves')
+    try:
+        files = [os.path.join(d, n) for n in os.listdir(d) if n.endswith('.curves')]
+    except OSError:
+        return
+    keep = {os.path.normcase(rewind_curves(r)) for r in newest_replays()}
+    files.sort(key=os.path.getmtime)
+    total = sum(os.path.getsize(f) for f in files)
+    for f in files:
+        if total <= REWIND_CACHE_LIMIT:
+            break
+        if os.path.normcase(f) in keep:
+            continue
+        try:
+            size = os.path.getsize(f)
+            os.remove(f)
+            total -= size
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- your own BAR name
