@@ -968,26 +968,35 @@ class MapPreview(QWidget):
                 if dist < 9:
                     continue        # inside the circle: the numbered circle is enough
                 # outside the circle: their own dot as well, like players away from every spot
+            q['small'] = True
             p.setBrush(q['color'])
             p.drawEllipse(QRectF(q['x'] - 5, q['y'] - 5, 10, 10))
 
-        # Names: strongest (and searched) players first. Each name goes right, left, above or below its dot;
-        # if every spot would overlap another name or dot it is left out (hover the dot or row to see it).
+        # Names: players shown by a small dot first, then strongest (and searched) players. Each name goes
+        # right, left, above or below its dot. A small dot always gets its name (on top of others if need be);
+        # a player in a numbered circle whose name has no free place is left out (hover the dot or row).
         taken = [QRectF(q['x'] - 10, q['y'] - 10, 20, 20) for q in dots]
-        for q in sorted(dots, key=lambda q: -q['rank']):
+        for q in sorted(dots, key=lambda q: (not q.get('small'), -q['rank'])):
             spots = [(q['x'] + 12, q['y'] - 8), (q['x'] - 12 - q['w'], q['y'] - 8),
                      (q['x'] - q['w'] / 2, q['y'] - 25), (q['x'] - q['w'] / 2, q['y'] + 8)]
             # dots at the map's edge: the same places, pushed back onto the map
             spots += [(min(max(cx, fx), fx + fw - q['w']), min(max(cy, fy), fy + fh - 16)) for cx, cy in spots]
+            fallback = None
             for cx, cy in spots:
                 r = QRectF(cx, cy, q['w'], 16)
                 if r.left() < fx - 2 or r.right() > fx + fw + 2 or r.top() < fy - 2 or r.bottom() > fy + fh + 2:
                     continue
+                fallback = fallback or (cx, cy, r)
                 if any(r.intersects(t) for t in taken):
                     continue
                 self.draw_label(p, q, int(cx), int(cy), False)
                 taken.append(r)
                 break
+            else:
+                if q.get('small') and fallback:
+                    cx, cy, r = fallback
+                    self.draw_label(p, q, int(cx), int(cy), False)
+                    taken.append(r)
 
         # Hovered player: ring around the dot, name on a dark box
         if self.hover:

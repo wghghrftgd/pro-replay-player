@@ -6,7 +6,7 @@ A replay browser and player for [Beyond All Reason](https://www.beyondallreason.
 Find any replay – on your PC or on the BAR server – see the map with everyone's start position, and play it
 with one click. On Windows you can also **rewind**: play a replay backwards and jump anywhere in it.
 
-![PRO Replay Player – My Replays](docs/screenshot.png)
+![PRO Replay Player – My Replays](docs/my-replays-v2.png)
 
 ## Download
 
@@ -34,7 +34,7 @@ The app finds BAR's data folder by itself. If it can't, it asks for it once.
 All replays on your PC, newest first. Filter by player (several, separated by commas), map, date, mode and
 result. Click a replay to see it in the [map preview](#map-preview); double-click it to play it.
 
-![Replay list with Rewind marks](docs/rewind-list.png)
+![Replay list with Rewind marks](docs/replay-list-v2.png)
 
 **The Result column:**
 
@@ -57,7 +57,7 @@ replay that is not prepared for Rewind, the app asks how to play it:
 
 **The buttons below the list:**
 
-![Buttons](docs/buttons.png)
+![Buttons](docs/buttons-v2.png)
 
 | Button | What it does |
 |---|---|
@@ -71,7 +71,7 @@ Right-click a replay for **Show replay file** and **Show Rewind file**.
 
 ## Search Online
 
-![Search Online](docs/search-online.png)
+![Search Online](docs/search-online-v2.png)
 
 Search the BAR replay server:
 
@@ -86,7 +86,7 @@ The searched players are highlighted in the results. **Download & play** downloa
 
 ## Map preview
 
-<img src="docs/map-preview.png" width="420" align="right" alt="Map preview">
+<img src="docs/map-preview-v2.png" width="420" align="right" alt="Map preview">
 
 The panel on the right shows the selected game:
 
