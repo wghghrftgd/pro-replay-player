@@ -2235,14 +2235,12 @@ class MainWindow(QMainWindow):
                 started = f.result()
             except Exception:
                 started = True
-            if not started:
+            if started is False:          # None: the server could not be asked now
                 self.not_started.add(path)
                 for it in self.list.items():
                     if it.data(0, ROLE).path == path:
                         it.data(0, ROLE).not_started = True
-                        it.setToolTip(3, 'Incomplete: the game never began in this recording (it stopped in the '
-                                         'lobby or the start countdown).\nIf the game went on, Play uses the BAR '
-                                         "server's full recording of it.")
+                        it.setToolTip(3, 'The game never began (stopped before the start, e.g. by a vote).')
                 self.list.viewport().update()
         if self.started_queue:
             self.started_path = self.started_queue.popleft()

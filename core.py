@@ -213,13 +213,15 @@ def replay_length_seconds(path):
     return 0
 
 
-STARTED_CACHE = os.path.join(APP_DIR, 'started_cache.json')
+STARTED_CACHE = os.path.join(APP_DIR, 'started_cache2.json')     # 2: the server's recording counts too
 _started_cache = None
 
 
 def replay_started(path):
-    """Whether the game in a recording began (it has game frames): False for one stopped in the lobby or
-    during the start countdown. Cached per file (name, size, time)."""
+    """Whether the game of a recording began. False only when it never did (e.g. stopped by a vote before
+    the start): a recording that stopped in the lobby while the game went on (BAR closed, a crash) counts
+    as started, which the server's recording of the same game shows. None when that cannot be asked now.
+    Cached per file (name, size, time)."""
     global _started_cache
     if _started_cache is None:
         try:
@@ -236,6 +238,10 @@ def replay_started(path):
     if hit and hit[:2] == stamp:
         return hit[2]
     started = replay_length_seconds(path) > 0 or _has_frame(path)
+    if not started:
+        started = _server_started(path)
+        if started is None:
+            return None         # not cached: asked again next time
     _started_cache[key] = stamp + [started]
     try:
         tmp = STARTED_CACHE + '.part'
@@ -247,11 +253,31 @@ def replay_started(path):
     return started
 
 
-def _has_frame(path):
-    """Whether a recording's stream has a game frame (NETMSG_KEYFRAME or NEWFRAME), read as a stream up to
-    the first one (frames follow right after the start)."""
+def _server_started(path):
+    """Whether the server's recording of the game has game frames (False also when it has none of it);
+    None when the server cannot be asked."""
+    gid = replay_game_id(path)
+    if not gid:
+        return False
     try:
-        with gzip.open(path, 'rb') as f:
+        d = http_json(f'{API}/replays/{gid}')
+    except Exception as e:
+        return False if '404' in str(e) else None
+    if not d.get('fileName'):
+        return False
+    req = urllib.request.Request(DEMO_STORE + urllib.parse.quote(d['fileName']), headers={'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return _has_frame(r)
+    except OSError:
+        return None
+
+
+def _has_frame(src):
+    """Whether a recording's stream has a game frame (NETMSG_KEYFRAME or NEWFRAME), read as a stream up to
+    the first one (frames follow right after the start). `src` is a path or an open (gzipped) stream."""
+    try:
+        with (gzip.open(src, 'rb') if isinstance(src, str) else gzip.GzipFile(fileobj=src)) as f:
             buf = f.read(1 << 20)
             if len(buf) < 352:
                 return False
