@@ -44,7 +44,7 @@ os.makedirs(APP_DIR, exist_ok=True)
 BAR_PATH_CFG = os.path.join(APP_DIR, 'bar-path.txt')
 DETAIL_CACHE_DIR = os.path.join(APP_DIR, 'detailcache')
 LOCAL_DETAIL_DIR = os.path.join(APP_DIR, 'localdetailcache')
-LOCAL_PARSER_VERSION = 7      # raise when parse_local_replay changes, so cached results are made again
+LOCAL_PARSER_VERSION = 8      # raise when parse_local_replay changes, so cached results are made again
 MAP_CACHE_DIR = os.path.join(APP_DIR, 'mapcache')
 ICON_DIR = os.path.join(APP_DIR, 'icons')
 USERS_CACHE = os.path.join(APP_DIR, 'players.txt')
@@ -1031,6 +1031,10 @@ def parse_local_replay(path, map_pos=None):
     return {
         '_local': True,
         '_parser': LOCAL_PARSER_VERSION,
+        # the recording stopped before the game began: where everyone spawned is only in the server's
+        # full recording of the same game (see fetch_starts)
+        '_notStarted': started_at is None,
+        '_gameId': None if re.fullmatch('0+', raw[280:296].hex()) else raw[280:296].hex(),
         'durationMs': max(0, game_t) * 1000,
         'preset': preset,
         'Map': mp,
@@ -1171,7 +1175,12 @@ REAL_STARTS_VERSION = 5     # raise when fetch_real_starts changes, so games are
 
 def needs_real_starts(detail):
     """Whether an online game has a player without a valid start position (and it was not looked up yet)."""
-    if not detail or detail.get('_local') or detail.get('_realStarts') == REAL_STARTS_VERSION or not detail.get('fileName'):
+    if not detail or detail.get('_realStarts') == REAL_STARTS_VERSION:
+        return False
+    if detail.get('_local'):
+        if not (detail.get('_notStarted') and detail.get('_gameId')):
+            return False
+    elif not detail.get('fileName'):
         return False
     if detail.get('_realStarts'):
         return True         # read with an older version: read again
@@ -1228,6 +1237,20 @@ def fetch_real_starts(detail, limit=4 << 20):
         return None
     starts, moved = reader.result(subs, W, H)
     return {'starts': starts, 'boxes': moved}
+
+
+def fetch_starts(detail):
+    """fetch_real_starts for an online game, and for a local recording that stopped before the game
+    began: from the server's full recording of the same game ({} when the server has none)."""
+    if not detail.get('_local'):
+        return fetch_real_starts(detail)
+    try:
+        d = http_json(f"{API}/replays/{detail['_gameId']}")
+    except Exception:
+        return None         # server not reachable: tried again next time
+    if not d.get('fileName') or not d.get('durationMs'):
+        return {'starts': {}, 'boxes': {}}
+    return fetch_real_starts({'fileName': d['fileName'], 'Map': detail.get('Map')})
 
 
 def apply_real_starts(detail, starts):

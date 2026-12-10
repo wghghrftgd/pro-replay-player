@@ -2618,7 +2618,9 @@ class MainWindow(QMainWindow):
             return          # not readable now: shown without the refused positions
         core.apply_real_starts(d, starts)
         gid = str(d.get('id') or '')
-        if re.fullmatch(r'[0-9a-f]{32}', gid):        # kept, so it is read only once
+        if key.startswith('local:'):
+            core.save_local_detail(os.path.basename(key[6:]), d)
+        elif re.fullmatch(r'[0-9a-f]{32}', gid):        # kept, so it is read only once
             try:
                 with open(os.path.join(core.DETAIL_CACHE_DIR, gid + '.json'), 'w', encoding='utf-8') as fh:
                     json.dump(d, fh, separators=(',', ':'))
@@ -2632,7 +2634,7 @@ class MainWindow(QMainWindow):
         """Numbered start positions of a replay: (who -> index, positions, numbers)."""
         if key not in self.real_starts and core.needs_real_starts(d):
             # a start position BAR refused: read the real ones from the start of the replay file
-            self.real_starts[key] = POOL.submit(core.fetch_real_starts, d)
+            self.real_starts[key] = POOL.submit(core.fetch_starts, d)
         s = self.spot_cache.get(key)
         if s is None:
             s = self.spot_cache[key] = core.replay_spots(d, self.map_pos)
