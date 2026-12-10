@@ -95,8 +95,8 @@ The panel on the right shows the selected game:
 - **Numbered start positions** – where BAR suggests start positions for that map and lobby size, they are
   shown numbered per team, as in the game. A player on one fills it with their colour, and their number is
   shown next to their name in the team list (e.g. **#3**).
-- **Near a position:** a player who started close to a numbered position, but not exactly on it, still
-  counts as that position. A small dot at the edge of the circle shows exactly where they started.
+- **Near a position:** a player who started close to a numbered position, but outside its circle, still
+  counts as that position; their own dot shows exactly where they started.
 - **Where BAR placed a player itself** (they did not pick a spot, or picked one outside their start box),
   the real spawn point is read from the replay or, if needed, from the BAR server's recording.
 - **The teams** with their players, OS and average OS, and which team won.

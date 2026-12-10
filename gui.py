@@ -959,21 +959,15 @@ class MapPreview(QWidget):
         p.setPen(QPen(QColor(0, 0, 0), 1.5))
         for q in dots:
             if q['name'] in self.spot_no:
-                # counted as that numbered spot; if they stood a bit beside it, a small dot shows exactly where
+                # counted as that numbered spot; if they stood outside its circle, their dot shows where
                 c = spot_xy.get(got.get(q['name']))
                 if c is None:
                     continue
                 dx, dy = q['x'] - c.x(), q['y'] - c.y()
                 dist = (dx * dx + dy * dy) ** 0.5
-                if dist < 6:
-                    continue        # on the spot: the numbered circle is enough
-                if dist > 9:
-                    p.setPen(QPen(QColor(255, 255, 255, 170), 1))
-                    p.drawLine(QPointF(c.x() + dx / dist * 9, c.y() + dy / dist * 9), QPointF(q['x'], q['y']))
-                p.setPen(QPen(QColor(0, 0, 0), 1.5))
-                p.setBrush(q['color'])
-                p.drawEllipse(QRectF(q['x'] - 3.5, q['y'] - 3.5, 7, 7))
-                continue
+                if dist < 9:
+                    continue        # inside the circle: the numbered circle is enough
+                # outside the circle: their own dot as well, like players away from every spot
             p.setBrush(q['color'])
             p.drawEllipse(QRectF(q['x'] - 5, q['y'] - 5, 10, 10))
 
