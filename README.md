@@ -29,7 +29,7 @@ A replay browser and player for [Beyond All Reason](https://www.beyondallreason.
 
 ## Rewind
 
-The **Rewind** button (My Replays) plays the selected replay in BAR-Rewind: you can play it backwards,
+The **Play with Rewind** button (My Replays) plays the selected replay in BAR-Rewind: you can play it backwards,
 at any speed, and jump to any point – also back in time, which normal BAR replays cannot do.
 
 **How it works:** BAR cannot run a replay backwards. So the replay is first re-simulated once, invisibly,
@@ -53,7 +53,7 @@ the checkbox are not shown).
 The prepared recording is a file of its own (`.curves`). Share it together with the replay, and the other
 person can Rewind at once, without preparing it:
 
-- **Find it:** select the replay and click **Rewind file**, or right-click the replay and choose
+- **Find it:** select the replay and click **Share Rewind file**, or right-click the replay and choose
   **Show Rewind file**. The folder opens with the file selected.
 - **Use it:** drop the replay (`.sdfz`) and its Rewind file (`.curves`) into the app together. The app keeps
   the Rewind file and starts Rewind right away. (A Rewind file needs its replay; on its own it is refused.)

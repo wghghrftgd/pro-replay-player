@@ -107,6 +107,9 @@ QPushButton:hover {{ background: {css(INPUT)}; }}
 QPushButton:disabled {{ color: {css(MUTED)}; border-color: {css(INPUT)}; }}
 QPushButton[accent="true"] {{ background: {css(ACCENT)}; color: black; border: 1px solid {css(ACCENT)}; }}
 QPushButton[accent="true"]:hover {{ background: rgb(250,186,90); }}
+QPushButton[ghost="true"] {{ border: 1px solid transparent; color: {css(MUTED)}; padding: 7px 10px; }}
+QPushButton[ghost="true"]:hover {{ color: {css(FG)}; background: {css(INPUT)}; }}
+QPushButton[ghost="true"]:disabled {{ color: {css(LINE)}; }}
 QPushButton[tab="true"] {{ border: none; border-radius: 15px; padding: 6px 18px; color: {css(MUTED)}; }}
 QPushButton[tab="true"]:hover {{ color: {css(FG)}; background: transparent; }}
 QPushButton[tab="true"][active="true"] {{ background: {css(LINE)}; color: {css(FG)}; }}
@@ -241,6 +244,56 @@ def button(text, width=None, accent=False):
     if accent:
         b.setProperty('accent', True)
     b.setCursor(Qt.PointingHandCursor)
+    return b
+
+
+def line_icon(kind, color=None, size=18):
+    """A small outline icon in the text colour: 'folder' or 'share'."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPainterPath
+    pm = QPixmap(size * 2, size * 2)
+    pm.fill(Qt.transparent)
+    pm.setDevicePixelRatio(2)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(color or MUTED, 1.4)
+    pen.setJoinStyle(Qt.RoundJoin)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    s = size / 18
+    path = QPainterPath()
+    if kind == 'folder':
+        path.moveTo(2.5 * s, 4.5 * s)
+        path.lineTo(7 * s, 4.5 * s)
+        path.lineTo(8.5 * s, 6.5 * s)
+        path.lineTo(15.5 * s, 6.5 * s)
+        path.lineTo(15.5 * s, 14 * s)
+        path.lineTo(2.5 * s, 14 * s)
+        path.closeSubpath()
+        p.drawPath(path)
+    else:   # share: a box with an arrow out of it
+        path.moveTo(7 * s, 7 * s)
+        path.lineTo(3.5 * s, 7 * s)
+        path.lineTo(3.5 * s, 15 * s)
+        path.lineTo(14.5 * s, 15 * s)
+        path.lineTo(14.5 * s, 11 * s)
+        p.drawPath(path)
+        p.drawLine(QPointF(8 * s, 10 * s), QPointF(14.5 * s, 3.5 * s))
+        p.drawLine(QPointF(10 * s, 3.5 * s), QPointF(14.5 * s, 3.5 * s))
+        p.drawLine(QPointF(14.5 * s, 3.5 * s), QPointF(14.5 * s, 8 * s))
+    p.end()
+    icon = QIcon(pm)
+    return icon
+
+
+def ghost_button(text, kind):
+    b = button(text)
+    b.setProperty('ghost', True)
+    icon = line_icon(kind)
+    icon.addPixmap(line_icon(kind, FG).pixmap(18, 18), QIcon.Active)
+    b.setIcon(icon)
+    from PySide6.QtCore import QSize
+    b.setIconSize(QSize(18, 18))
     return b
 
 
@@ -1265,33 +1318,41 @@ class MainWindow(QMainWindow):
         self.split_local.setCollapsible(0, False)
         self.split_local.setCollapsible(1, False)
         pl.addWidget(self.split_local, 1)
-        self.btn_play = button('Play', 130)
-        self.btn_folder = button('Open folder', 130)
-        self.btn_rewind = button('Rewind', 130)
+        # file actions quiet on the left, playing on the right with Play the one filled button
+        self.btn_play = button('Play', 130, accent=True)
+        self.btn_play.setToolTip('Play the replay in BAR (forward only).')
+        self.btn_folder = ghost_button('Open folder', 'folder')
+        self.btn_folder.setToolTip('Opens the folder with your replays.')
+        self.btn_rewind = button('Play with Rewind', 150)
         self.btn_rewind.setToolTip('Play the replay in BAR-Rewind: jump anywhere and play it backwards.\n'
                                    'The first time, the replay is re-simulated once in the background\n'
                                    '(about a minute for 15 minutes of game).')
-        self.btn_rewind_file = button('Rewind file', 130)
+        self.btn_rewind_file = ghost_button('Share Rewind file', 'share')
         self.btn_rewind_file.setToolTip("Shows the selected replay's Rewind file (.curves) in its folder.\n"
                                         'Share it together with the replay (.sdfz): whoever drops both into\n'
                                         'the app can Rewind at once, without preparing it.')
-        bar_buttons = [self.btn_folder, self.btn_play]
         self.chk_rewind_bg = QCheckBox('Prepare Rewind in the background')
         self.chk_rewind_bg.setToolTip(
             f'Prepares the {core.REWIND_BG_COUNT} newest replays for Rewind while BAR is closed, one at a time\n'
             'and at the lowest priority, so Rewind starts at once.\n'
             'Each takes a few minutes, about 2 CPU cores and up to 5 GB of memory.\n'
-            'Stops as soon as BAR or a replay is started.')
+            'Pauses while BAR runs and goes on afterwards.')
         self.chk_rewind_bg.setChecked(core.rewind_bg_enabled())
-        if core.rewind_dir():
-            bar_buttons.insert(1, self.btn_rewind_file)
-            bar_buttons.insert(2, self.btn_rewind)
-        else:
+        if not core.rewind_dir():
             self.btn_rewind.hide()
             self.btn_rewind_file.hide()
             self.chk_rewind_bg.hide()
-        bar = self._button_bar(bar_buttons)
-        bar.insertWidget(0, self.chk_rewind_bg)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 8, 0, 0)
+        bar.setSpacing(6)
+        bar.addWidget(self.btn_folder)
+        bar.addWidget(self.btn_rewind_file)
+        bar.addSpacing(18)
+        bar.addWidget(self.chk_rewind_bg)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_rewind)
+        bar.addSpacing(4)
+        bar.addWidget(self.btn_play)
         pl.addLayout(bar)
         self.pages.addWidget(page)
 
@@ -1407,6 +1468,7 @@ class MainWindow(QMainWindow):
         self.results.itemDoubleClicked.connect(lambda *_: (flash(self.btn_dlplay), self.add_selected_online(True)))
         self.results.itemSelectionChanged.connect(self.online_selection)
         self.list.itemSelectionChanged.connect(self.local_selection)
+        self.list.itemSelectionChanged.connect(self.update_share_button)
         self.txt_player.textEdited.connect(lambda *_: self.update_suggestions())
         self.txt_player.returnPressed.connect(lambda: self.search(False))
         self.txt_player.installEventFilter(self)
@@ -1635,7 +1697,7 @@ class MainWindow(QMainWindow):
             box.setWindowTitle('Play replay')
             box.setText('Play the replay normally, or with Rewind (backwards and seeking in both directions)?')
             b_play = box.addButton('Play', QMessageBox.AcceptRole)
-            b_rewind = box.addButton('Rewind', QMessageBox.AcceptRole)
+            b_rewind = box.addButton('Play with Rewind', QMessageBox.AcceptRole)
             box.addButton(QMessageBox.Cancel)
             box.setDefaultButton(b_play)
             box.exec()
@@ -1670,6 +1732,10 @@ class MainWindow(QMainWindow):
             self.error('Drop a Rewind file together with its replay (.sdfz):\n' + '\n'.join(unpaired))
         self.refresh_rewind_marks()
         return bool(replays)
+
+    def update_share_button(self):
+        sel = self.list.selectedItems()
+        self.btn_rewind_file.setEnabled(any(core.rewind_ready(it.data(0, ROLE).path) for it in sel))
 
     def show_rewind_file(self):
         sel = [it.data(0, ROLE).path for it in self.list.selectedItems()]
@@ -1856,6 +1922,7 @@ class MainWindow(QMainWindow):
         """The Rewind marks in the list: prepared replays, and the one being prepared with its progress."""
         if not core.rewind_dir():
             return
+        self.update_share_button()
         busy = {}
         if self.rewind_bg:
             busy[os.path.splitext(os.path.basename(self.rewind_bg['replay']))[0]] = self.rewind_bg['pct']
