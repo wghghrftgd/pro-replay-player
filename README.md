@@ -3,34 +3,116 @@
 # PRO Replay Player
 
 A replay browser and player for [Beyond All Reason](https://www.beyondallreason.info/) (BAR), for Windows and Linux.
+Find any replay – on your PC or on the BAR server – see the map with everyone's start position, and play it
+with one click. On Windows you can also **rewind**: play a replay backwards and jump anywhere in it.
 
-![PRO Replay Player](docs/screenshot.png)
+![PRO Replay Player – My Replays](docs/screenshot.png)
 
-## Features
+## Download
 
-- **My Replays** – all replays on your PC with mode, map, duration and your result (Won / Lost and OS).
-  Filter by date range and map. Drag & drop `.sdfz` files to play them.
-- **Search Online** – find replays on the BAR replay server by player (several at once), map, mode and date,
-  then download and play them with one click. With a map chosen you can also search for games where
-  the player started on a certain position.
-- **Map preview** – map picture with everyone's start position, teams and OS. Where BAR suggests start
-  positions, they are numbered per team as in the game, with each player's position in the team list.
+Get the latest version from the [Releases](../../releases) page:
+
+- **Windows:** `PRO Replay Player.exe` – just start it, nothing to install.
+- **Linux:** `PRO-Replay-Player-Linux.zip` – see [Linux](#linux) below.
+
+The app finds BAR's data folder by itself. If it can't, it asks for it once.
+
+## Features at a glance
+
+- **[My Replays](#my-replays)** – all replays on your PC, with mode, map, duration and your result.
+- **[Search Online](#search-online)** – find replays on the BAR server by player, map, mode, date and start position.
+- **[Map preview](#map-preview)** – the map with everyone's start position, teams and OS.
 - **Plays any replay** – the right engine, map and game version are downloaded automatically
   (with a progress bar, also in the Windows taskbar).
-- **Seek in replays** – an in-game timeline-widget to jump forward to any point of the replay.
-  Ctrl + drag moves it, Ctrl + mouse wheel resizes it.
-- **Rewind** – play a replay backwards and jump anywhere, forward and back, with
-  [BAR-Rewind](https://github.com/LuEklund/BAR-Rewind). Optionally prepared in the background.
-  See [Rewind](#rewind) below.
-- **Incomplete recordings** – if your recording stopped before the game began (BAR closed in the lobby,
-  a crash), Play uses the BAR server's full recording of the same game instead (downloaded automatically).
-- **Leaves your BAR setup alone** – settings that older engines change are backed up before
-  a replay and restored afterwards. The timeline widget only exists while the replay runs.
+- **[Seek in replays](#seek-in-replays)** – an in-game timeline to jump forward to any point.
+- **[Rewind](#rewind)** – play backwards, at any speed, and jump anywhere, forward and back (Windows).
+- **Leaves your BAR setup alone** – settings that older engines change are backed up before a replay and
+  restored afterwards. The timeline widgets only exist while the replay runs.
+
+## My Replays
+
+All replays on your PC, newest first. Filter by player (several, separated by commas), map, date, mode and
+result. Click a replay to see it in the [map preview](#map-preview); double-click it to play it.
+
+![Replay list with Rewind marks](docs/rewind-list.png)
+
+**The Result column:**
+
+- **Won / Lost** and your OS in that game, with your faction.
+- **not played** – you were not a player in that game (spectator, or someone else's replay).
+- **not started** (orange) – the game never began, e.g. it was stopped by a vote before the start.
+  The recording only contains the lobby.
+
+**↺ Rewind** next to the map name means the replay is prepared for [Rewind](#rewind) and starts at once;
+while one is being prepared, its progress is shown instead (e.g. **↺ 43 %**).
+
+**Incomplete recordings:** if your recording stopped before the game began (BAR closed in the lobby, a
+crash) but the game went on without you, **Play** uses the BAR server's full recording of the same game
+instead (downloaded automatically). Such recordings are *not* marked as "not started".
+
+**Drag & drop:** drop `.sdfz` files onto the dashed box to play them. For a
+replay that is not prepared for Rewind, the app asks how to play it:
+
+![Play or Rewind?](docs/drop-question.png)
+
+**The buttons below the list:**
+
+![Buttons](docs/buttons.png)
+
+| Button | What it does |
+|---|---|
+| **Open replay folder** | Opens BAR's replay folder. |
+| **Share Rewind file** | Shows the selected replay's Rewind file, to [share it](#sharing-a-replay-with-its-rewind-file). Greyed out when the replay has none. |
+| **Prepare Rewind in the background** | Prepares your newest replays for Rewind ahead of time, see [below](#prepare-rewind-in-the-background-checkbox). |
+| **Play with Rewind** | Plays the selected replay in [Rewind](#rewind). |
+| **Play** | Plays the selected replay normally. |
+
+Right-click a replay for **Show replay file** and **Show Rewind file**.
+
+## Search Online
+
+![Search Online](docs/search-online.png)
+
+Search the BAR replay server:
+
+- **Player** – one or several (separated by commas). Names are suggested while you type.
+- **Map**, **mode** (duel, small team, large team, FFA) and **date range**.
+- **Position** – with a player and a map chosen, find only games where that player started on a certain
+  numbered start position.
+- **No bots** / **Only games that ended normally** – leave out games with AIs, or games that were stopped early.
+
+The searched players are highlighted in the results. **Download & play** downloads the replay and starts it;
+**Download only** saves it to your replay folder; **Load more** gets the next page of results.
+
+## Map preview
+
+<img src="docs/map-preview.png" width="420" align="right" alt="Map preview">
+
+The panel on the right shows the selected game:
+
+- **The map** with the teams' start boxes and a dot in each player's colour where they started, with
+  their name and faction. Hover a player in the team list (or a dot) to highlight them.
+- **Numbered start positions** – where BAR suggests start positions for that map and lobby size, they are
+  shown numbered per team, as in the game. A player on one fills it with their colour, and their number is
+  shown next to their name in the team list (e.g. **#3**).
+- **Near a position:** a player who started close to a numbered position, but not exactly on it, still
+  counts as that position. A small dot at the edge of the circle shows exactly where they started.
+- **Where BAR placed a player itself** (they did not pick a spot, or picked one outside their start box),
+  the real spawn point is read from the replay or, if needed, from the BAR server's recording.
+- **The teams** with their players, OS and average OS, and which team won.
+
+<br clear="right">
+
+## Seek in replays
+
+When you play a replay normally, an in-game timeline lets you jump **forward** to any point of the replay
+(BAR replays cannot go back – for that, use [Rewind](#rewind)). **Ctrl + drag** moves it,
+**Ctrl + mouse wheel** resizes it.
 
 ## Rewind
 
-The **Play with Rewind** button (My Replays) plays the selected replay in BAR-Rewind: you can play it backwards,
-at any speed, and jump to any point – also back in time, which normal BAR replays cannot do.
+**Play with Rewind** plays the selected replay in BAR-Rewind: play it backwards, at any speed, and jump to
+any point – also back in time, which normal BAR replays cannot do.
 
 **How it works:** BAR cannot run a replay backwards. So the replay is first re-simulated once, invisibly,
 at full speed, and everything that happens (units, shots, terrain, economy, …) is recorded. BAR-Rewind
@@ -43,10 +125,27 @@ the checkbox are not shown).
 - **The first time takes a while:** about 1.5 minutes for a 15 minute game on a fast PC, longer on slower
   PCs. The progress is shown in the status line.
 - **Stored losslessly packed**, about 25–120 MB per game (4–5 times smaller than BAR-Rewind's own files).
-- **Marks in the list:** replays that are ready show a blue **↺ Rewind** badge next to the map name;
-  the one being prepared shows its progress (e.g. **↺ 43 %**).
-- **Double-click or drag & drop** a replay that is ready, and it opens in Rewind. A replay that is not
-  ready plays normally on double-click; on drag & drop the app asks whether to play it or Rewind it.
+- **Double-click or drag & drop** a replay that is ready (**↺ Rewind**), and it opens in Rewind. A replay
+  that is not ready plays normally on double-click; on drag & drop the app asks whether to play it or
+  Rewind it.
+
+### The Rewind timeline (in game)
+
+![Rewind timeline](docs/rewind-timeline.png)
+
+A panel at the bottom, left of the player list:
+
+- **`||` – pause / play.** It really pauses the game (like BAR's Pause key): everything stops, also
+  shots and effects. Play again goes on at the speed from before, also backwards.
+- **skip** – before the game has begun, the `||` button reads **skip**: it starts the game at once, so a
+  replay never hangs in the countdown.
+- **Speed:** `-4x` `-2x` `-1x` backwards, `0.5x` … `20x` forwards. The current speed is orange.
+  Choosing a speed while paused plays on at that speed.
+- **Timeline:** click or drag anywhere to jump there (forward and back). The time under the mouse is shown.
+  While paused, the picture jumps to the new point and stays paused.
+- **Keys:** `Space` or `Pause` play/pause (or skip before the start), `R` reverse direction; with the mouse
+  over the timeline: `Left` / `Right` 10 seconds back / ahead, `Up` / `Down` double / halve the speed.
+- **Ctrl + drag** moves it, **Ctrl + mouse wheel** resizes it (remembered).
 
 ### Sharing a replay with its Rewind file
 
@@ -57,17 +156,6 @@ person can Rewind at once, without preparing it:
   **Show Rewind file**. The folder opens with the file selected.
 - **Use it:** drop the replay (`.sdfz`) and its Rewind file (`.curves`) into the app together. The app keeps
   the Rewind file and starts Rewind right away. (A Rewind file needs its replay; on its own it is refused.)
-
-### The Rewind timeline (in game)
-
-A panel at the bottom, left of the player list, in the look of the seek widget:
-
-- **Speed buttons:** `||` pause/play, `-4x` `-2x` `-1x` backwards, `0.5x` … `20x` forwards.
-  The current speed is orange.
-- **Timeline:** click or drag anywhere to jump there (forward and back). The time under the mouse is shown.
-- **Keys:** `Space` play/pause, `R` reverse direction; with the mouse over the timeline:
-  `Left` / `Right` 10 seconds back / ahead, `Up` / `Down` double / halve the speed.
-- **Ctrl + drag** moves it, **Ctrl + mouse wheel** resizes it (remembered).
 
 ### "Prepare Rewind in the background" (checkbox)
 
@@ -97,14 +185,6 @@ BAR-Rewind is a separate program by LuEklund and contributors, licensed under th
 folder `bar-rewind` (with its license and a `SOURCE.md`) and only starts it. The copy shipped here is
 changed: packed recordings, a work folder of its own, pausing, and the timeline's look. Its complete
 source code, with these changes, is attached to every release as `BAR-Rewind-source.zip`.
-
-
-Get the latest version from the [Releases](../../releases) page:
-
-- **Windows:** `PRO Replay Player.exe` – just start it, nothing to install.
-- **Linux:** `PRO-Replay-Player-Linux.zip` – see below.
-
-The app finds BAR's data folder by itself. If it can't, it asks for it once.
 
 ## Linux
 
