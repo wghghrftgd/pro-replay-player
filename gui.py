@@ -1321,7 +1321,7 @@ class MainWindow(QMainWindow):
         # file actions quiet on the left, playing on the right with Play the one filled button
         self.btn_play = button('Play', 130, accent=True)
         self.btn_play.setToolTip('Play the replay in BAR (forward only).')
-        self.btn_folder = ghost_button('Open folder', 'folder')
+        self.btn_folder = ghost_button('Open replay folder', 'folder')
         self.btn_folder.setToolTip('Opens the folder with your replays.')
         self.btn_rewind = button('Play with Rewind', 150)
         self.btn_rewind.setToolTip('Play the replay in BAR-Rewind: jump anywhere and play it backwards.\n'
