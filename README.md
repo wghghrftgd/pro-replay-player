@@ -39,9 +39,11 @@ result. Click a replay to see it in the [map preview](#map-preview); double-clic
 **The Result column:**
 
 - **Won / Lost** and your OS in that game, with your faction.
-- **not played** – you were not a player in that game (spectator, or someone else's replay).
+- **–** – you were not a player in that game (spectator, or someone else's replay).
 - **not started** (orange) – the game never began, e.g. it was stopped by a vote before the start.
   The recording only contains the lobby.
+- **stopped** (orange) – the game began but was stopped, e.g. by a vote: the BAR server says it did not
+  end normally and no team won.
 
 **↺ Rewind** next to the map name means the replay is prepared for [Rewind](#rewind) and starts at once;
 while one is being prepared, its progress is shown instead (e.g. **↺ 43 %**).

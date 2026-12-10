@@ -213,15 +213,19 @@ def replay_length_seconds(path):
     return 0
 
 
-STARTED_CACHE = os.path.join(APP_DIR, 'started_cache2.json')     # 2: the server's recording counts too
+STARTED_CACHE = os.path.join(APP_DIR, 'started_cache3.json')     # 3: also games stopped by a vote
 _started_cache = None
 
 
-def replay_started(path):
-    """Whether the game of a recording began. False only when it never did (e.g. stopped by a vote before
-    the start): a recording that stopped in the lobby while the game went on (BAR closed, a crash) counts
-    as started, which the server's recording of the same game shows. None when that cannot be asked now.
-    Cached per file (name, size, time)."""
+def replay_state(path):
+    """How the game of a recording ended:
+    'not_started' - it never began (e.g. stopped by a vote before the start). A recording that stopped in
+                    the lobby while the game went on (BAR closed, a crash) is not: the server's recording
+                    of the same game shows it began.
+    'stopped'     - it began but was stopped (e.g. by a vote): the server says it did not end normally
+                    and no team won.
+    'ok'          - anything else (also games the server does not know).
+    None when the server cannot be asked now. Cached per file (name, size, time)."""
     global _started_cache
     if _started_cache is None:
         try:
@@ -232,17 +236,17 @@ def replay_started(path):
     try:
         st = os.stat(path)
     except OSError:
-        return True
+        return 'ok'
     key, stamp = os.path.basename(path), [st.st_size, int(st.st_mtime)]
     hit = _started_cache.get(key)
     if hit and hit[:2] == stamp:
         return hit[2]
-    started = replay_length_seconds(path) > 0 or _has_frame(path)
-    if not started:
-        started = _server_started(path)
-        if started is None:
-            return None         # not cached: asked again next time
-    _started_cache[key] = stamp + [started]
+    state = _replay_state(path, replay_length_seconds(path) > 0 or _has_frame(path))
+    if state is None:
+        return None             # not cached: asked again next time
+    if state != 'stopped' and time.time() - st.st_mtime < 3 * 3600:
+        return state            # a fresh game may not be on the server yet: ask again later
+    _started_cache[key] = stamp + [state]
     try:
         tmp = STARTED_CACHE + '.part'
         with open(tmp, 'w', encoding='utf-8') as f:
@@ -250,27 +254,32 @@ def replay_started(path):
         os.replace(tmp, STARTED_CACHE)
     except OSError:
         pass
-    return started
+    return state
 
 
-def _server_started(path):
-    """Whether the server's recording of the game has game frames (False also when it has none of it);
-    None when the server cannot be asked."""
+def _replay_state(path, started):
     gid = replay_game_id(path)
     if not gid:
-        return False
+        return 'ok' if started else 'not_started'
     try:
         d = http_json(f'{API}/replays/{gid}')
     except Exception as e:
-        return False if '404' in str(e) else None
-    if not d.get('fileName'):
-        return False
-    req = urllib.request.Request(DEMO_STORE + urllib.parse.quote(d['fileName']), headers={'User-Agent': USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return _has_frame(r)
-    except OSError:
+        if '404' in str(e):
+            return 'ok' if started else 'not_started'
         return None
+    d = d.get('data', d) if isinstance(d, dict) else {}
+    if not started:
+        if not d.get('fileName'):
+            return 'not_started'
+        req = urllib.request.Request(DEMO_STORE + urllib.parse.quote(d['fileName']), headers={'User-Agent': USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                if not _has_frame(r):
+                    return 'not_started'
+        except OSError:
+            return None
+    won = any(t.get('winningTeam') is True for t in d.get('AllyTeams') or [])
+    return 'stopped' if d.get('gameEndedNormally') is False and not won else 'ok'
 
 
 def _has_frame(src):

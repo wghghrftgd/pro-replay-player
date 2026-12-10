@@ -42,6 +42,8 @@ FACTION_TINT = {'armada': QColor(40, 110, 240), 'cortex': QColor(220, 30, 30),
 MODES = {'All modes': '','Duel (1v1)': 'duel', 'Small team': 'team-small', 'Large team': 'team-large', 'FFA': 'ffa'}
 LOCAL_MODES = ['All modes', 'Duel (1v1)', 'Small team', 'Large team', 'FFA', 'PvE', 'Custom', 'Not online']
 LOCAL_RESULTS = ['All results', 'Won', 'Lost', 'Played', 'Not played']
+STOP_TIPS = {'not_started': 'The game never began (stopped before the start, e.g. by a vote).',
+             'stopped': 'The game was stopped (e.g. by a vote): it did not end normally and no team won.'}
 MODE_TAGS = (
     ('duel',       (QColor(42, 74, 128),  QColor(170, 210, 255))),
     ('small',      (QColor(36, 94, 86),   QColor(150, 235, 220))),
@@ -621,13 +623,15 @@ class ListDelegate(QStyledItemDelegate):
                     if k >= 0:
                         found.append((k, ti, pl))
             found.sort(key=lambda f: (f[0], f[1]))
-            if is_local and getattr(tag, 'not_started', False):
-                text('not started', ACCENT, x)      # the game never began: an incomplete recording
+            stop = getattr(tag, 'stop_state', None) if is_local else None
+            if stop:
+                # the game never began (an incomplete recording), or was stopped by a vote
+                text('not started' if stop == 'not_started' else 'stopped', ACCENT, x)
                 p.restore()
                 return
             if not found:
                 if is_local:
-                    text('not played', MUTED, x)      # watched or downloaded
+                    text('–', MUTED, x)      # not played in it: watched or downloaded
                 p.restore()
                 return
             mi = found[0][1]
@@ -1182,7 +1186,7 @@ class MainWindow(QMainWindow):
         self.header_pending = {}    # path -> Future[(game_id, length_seconds)]
         self.local_parse_pending = {}   # path -> Future[detail_dict | None]
         self.local_parse_queue = deque()
-        self.started_queue, self.started_future, self.not_started = deque(), None, set()
+        self.started_queue, self.started_future, self.stop_states = deque(), None, {}
         self.local_cache = core.load_local_cache()  # filename -> {size, mtime, gid, sec, status, checked_at}
         self._local_cache_dirty = False
         self._local_cache_last_save = time.monotonic()
@@ -2242,7 +2246,8 @@ class MainWindow(QMainWindow):
             self.preview_online.update()
 
     def tick_started(self):
-        """Marks recordings whose game never began, one file at a time in the background."""
+        """Marks recordings whose game never began or was stopped by a vote, one file at a time in the
+        background."""
         f = self.started_future
         if f is not None:
             if not f.done():
@@ -2250,19 +2255,19 @@ class MainWindow(QMainWindow):
             path = self.started_path
             self.started_future = None
             try:
-                started = f.result()
+                state = f.result()
             except Exception:
-                started = True
-            if started is False:          # None: the server could not be asked now
-                self.not_started.add(path)
+                state = 'ok'
+            if state in STOP_TIPS:          # None: the server could not be asked now
+                self.stop_states[path] = state
                 for it in self.list.items():
                     if it.data(0, ROLE).path == path:
-                        it.data(0, ROLE).not_started = True
-                        it.setToolTip(3, 'The game never began (stopped before the start, e.g. by a vote).')
+                        it.data(0, ROLE).stop_state = state
+                        it.setToolTip(3, STOP_TIPS[state])
                 self.list.viewport().update()
         if self.started_queue:
             self.started_path = self.started_queue.popleft()
-            self.started_future = POOL.submit(core.replay_started, self.started_path)
+            self.started_future = POOL.submit(core.replay_state, self.started_path)
 
     def tick_details(self):
         self.tick_started()
@@ -2397,7 +2402,7 @@ class MainWindow(QMainWindow):
             for c in range(5):
                 it.setToolTip(c, f'Engine {ver}' if ver else '')
             self.list.addTopLevelItem(it)
-            it.data(0, ROLE).not_started = path in self.not_started
+            it.data(0, ROLE).stop_state = self.stop_states.get(path)
             self.started_queue.append(path)
             if path in selected:
                 it.setSelected(True)
