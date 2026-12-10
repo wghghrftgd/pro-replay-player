@@ -622,6 +622,10 @@ class ListDelegate(QStyledItemDelegate):
                     if k >= 0:
                         found.append((k, ti, pl))
             found.sort(key=lambda f: (f[0], f[1]))
+            if is_local and getattr(tag, 'not_started', False):
+                text('not started', ACCENT, x)      # the game never began: an incomplete recording
+                p.restore()
+                return
             if not found:
                 if is_local:
                     text('not played', MUTED, x)      # watched or downloaded
@@ -1160,6 +1164,7 @@ class MainWindow(QMainWindow):
         self.header_pending = {}    # path -> Future[(game_id, length_seconds)]
         self.local_parse_pending = {}   # path -> Future[detail_dict | None]
         self.local_parse_queue = deque()
+        self.started_queue, self.started_future, self.not_started = deque(), None, set()
         self.local_cache = core.load_local_cache()  # filename -> {size, mtime, gid, sec, status, checked_at}
         self._local_cache_dirty = False
         self._local_cache_last_save = time.monotonic()
@@ -2218,7 +2223,33 @@ class MainWindow(QMainWindow):
             self.preview_local.update()
             self.preview_online.update()
 
+    def tick_started(self):
+        """Marks recordings whose game never began, one file at a time in the background."""
+        f = self.started_future
+        if f is not None:
+            if not f.done():
+                return
+            path = self.started_path
+            self.started_future = None
+            try:
+                started = f.result()
+            except Exception:
+                started = True
+            if not started:
+                self.not_started.add(path)
+                for it in self.list.items():
+                    if it.data(0, ROLE).path == path:
+                        it.data(0, ROLE).not_started = True
+                        it.setToolTip(3, 'Incomplete: the game never began in this recording (it stopped in the '
+                                         'lobby or the start countdown).\nIf the game went on, Play uses the BAR '
+                                         "server's full recording of it.")
+                self.list.viewport().update()
+        if self.started_queue:
+            self.started_path = self.started_queue.popleft()
+            self.started_future = POOL.submit(core.replay_started, self.started_path)
+
     def tick_details(self):
+        self.tick_started()
         self.update_detail_queue()
         self.update_local_queue()
         while self.local_parse_queue and len(self.local_parse_pending) < 4:
@@ -2350,6 +2381,8 @@ class MainWindow(QMainWindow):
             for c in range(5):
                 it.setToolTip(c, f'Engine {ver}' if ver else '')
             self.list.addTopLevelItem(it)
+            it.data(0, ROLE).not_started = path in self.not_started
+            self.started_queue.append(path)
             if path in selected:
                 it.setSelected(True)
             key = 'local:' + path

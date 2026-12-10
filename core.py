@@ -213,6 +213,64 @@ def replay_length_seconds(path):
     return 0
 
 
+STARTED_CACHE = os.path.join(APP_DIR, 'started_cache.json')
+_started_cache = None
+
+
+def replay_started(path):
+    """Whether the game in a recording began (it has game frames): False for one stopped in the lobby or
+    during the start countdown. Cached per file (name, size, time)."""
+    global _started_cache
+    if _started_cache is None:
+        try:
+            with open(STARTED_CACHE, encoding='utf-8') as f:
+                _started_cache = json.load(f)
+        except (OSError, ValueError):
+            _started_cache = {}
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    key, stamp = os.path.basename(path), [st.st_size, int(st.st_mtime)]
+    hit = _started_cache.get(key)
+    if hit and hit[:2] == stamp:
+        return hit[2]
+    started = replay_length_seconds(path) > 0 or _has_frame(path)
+    _started_cache[key] = stamp + [started]
+    try:
+        tmp = STARTED_CACHE + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_started_cache, f)
+        os.replace(tmp, STARTED_CACHE)
+    except OSError:
+        pass
+    return started
+
+
+def _has_frame(path):
+    """Whether a recording's stream has a game frame (NETMSG_KEYFRAME or NEWFRAME), read as a stream up to
+    the first one (frames follow right after the start)."""
+    try:
+        with gzip.open(path, 'rb') as f:
+            buf = f.read(1 << 20)
+            if len(buf) < 352:
+                return False
+            i = struct.unpack_from('<i', buf, 20)[0] + struct.unpack_from('<i', buf, 304)[0]
+            while True:
+                while i + 9 <= len(buf):
+                    size = struct.unpack_from('<I', buf, i + 4)[0]
+                    if size and buf[i + 8] in (1, 2):
+                        return True
+                    i += 8 + size
+                more = f.read(1 << 20)
+                if not more:
+                    return False
+                buf = buf[i:] + more
+                i = 0
+    except (OSError, EOFError, struct.error, gzip.BadGzipFile, zlib.error):
+        return True     # unreadable: not marked
+
+
 def replay_game_id(path):
     """The game ID stored in the file = the replay's ID in the online database (None if empty)."""
     try:
