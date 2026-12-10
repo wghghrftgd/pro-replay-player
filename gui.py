@@ -11,7 +11,7 @@ import types
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QSize, QUrl, QEvent, QFileInfo, QDate, Signal
+from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QPointF, QSize, QUrl, QEvent, QFileInfo, QDate, Signal
 from PySide6.QtGui import (QColor, QPainter, QPixmap, QFont, QFontMetrics, QPen, QDesktopServices, QIcon,
                            QGuiApplication, QPalette, QTextCharFormat)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -249,7 +249,6 @@ def button(text, width=None, accent=False):
 
 def line_icon(kind, color=None, size=18):
     """A small outline icon in the text colour: 'folder' or 'share'."""
-    from PySide6.QtCore import QPointF
     from PySide6.QtGui import QPainterPath
     pm = QPixmap(size * 2, size * 2)
     pm.fill(Qt.transparent)
@@ -903,6 +902,7 @@ class MapPreview(QWidget):
         # Numbered start positions of the map. A player standing on one fills it with their colour.
         got, spots, nums = app.spots(self.key, d)
         self.spot_no = {k: nums[i] for k, i in got.items()}
+        spot_xy = {}
         if spots and mp.get('width') and mp.get('height'):
             eW, eH = mp['width'] * 512.0, mp['height'] * 512.0
             colour = {}
@@ -918,6 +918,7 @@ class MapPreview(QWidget):
             p.setFont(nf)
             for i, sp in enumerate(spots):
                 r = QRectF(fx + sp['x'] / eW * fw - 9, fy + sp['z'] / eH * fh - 9, 18, 18)
+                spot_xy[i] = r.center()
                 c = colour.get(i)
                 if c is not None:
                     p.setPen(QPen(QColor(0, 0, 0), 1.5))
@@ -958,7 +959,21 @@ class MapPreview(QWidget):
         p.setPen(QPen(QColor(0, 0, 0), 1.5))
         for q in dots:
             if q['name'] in self.spot_no:
-                continue        # shown by its numbered circle
+                # counted as that numbered spot; if they stood a bit beside it, a small dot shows exactly where
+                c = spot_xy.get(got.get(q['name']))
+                if c is None:
+                    continue
+                dx, dy = q['x'] - c.x(), q['y'] - c.y()
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist < 6:
+                    continue        # on the spot: the numbered circle is enough
+                if dist > 9:
+                    p.setPen(QPen(QColor(255, 255, 255, 170), 1))
+                    p.drawLine(QPointF(c.x() + dx / dist * 9, c.y() + dy / dist * 9), QPointF(q['x'], q['y']))
+                p.setPen(QPen(QColor(0, 0, 0), 1.5))
+                p.setBrush(q['color'])
+                p.drawEllipse(QRectF(q['x'] - 3.5, q['y'] - 3.5, 7, 7))
+                continue
             p.setBrush(q['color'])
             p.drawEllipse(QRectF(q['x'] - 5, q['y'] - 5, 10, 10))
 

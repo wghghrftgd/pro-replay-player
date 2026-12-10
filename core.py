@@ -570,7 +570,7 @@ def fmt_human_date(ymd_hm):
 
 
 # ---------------------------------------------------------------- numbered start positions
-def assign_positions(players, positions, max_dist=450):
+def assign_positions(players, positions, max_dist=600):
     """players: {key: (x, z)}. Gives each player the start position they stand on (closest first,
     one player per position). Players who started freely away from every position get none.
     Returns {key: index into positions}."""
