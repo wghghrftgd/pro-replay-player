@@ -66,6 +66,7 @@ replay that is not prepared for Rewind, the app asks how to play it:
 | **Open replay folder** | Opens BAR's replay folder. |
 | **Share Rewind file** | Shows the selected replay's Rewind file, to [share it](#sharing-a-replay-with-its-rewind-file). Greyed out when the replay has none. |
 | **Prepare Rewind in the background** | Prepares your newest replays for Rewind ahead of time, see [below](#prepare-rewind-in-the-background-checkbox). |
+| **also while BAR runs** | Lets that preparation go on while BAR is open, see [below](#prepare-rewind-in-the-background-checkbox). |
 | **Play with Rewind** | Plays the selected replay in [Rewind](#rewind). |
 | **Play** | Plays the selected replay normally. |
 
@@ -124,8 +125,12 @@ same replay starts at once.
 Rewind is part of the Windows version; the Linux package does not include it yet (there the button and
 the checkbox are not shown).
 
-- **The first time takes a while:** about 1.5 minutes for a 15 minute game on a fast PC, longer on slower
-  PCs. The progress is shown in the status line.
+- **The first time, Rewind starts while it is still being prepared:** after about 25 seconds BAR opens
+  with the start of the game. While you watch, the rest is prepared in the background (about 1.5 minutes
+  for a 15 minute game on a fast PC, longer on slower PCs) and becomes playable bit by bit. The timeline
+  shows the part that is ready in grey and the rest dark, with "preparing …%". If you reach the end of
+  the ready part, the replay waits there ("waiting") and plays on as soon as more is ready; jumps further
+  ahead go to the end of the ready part.
 - **Stored losslessly packed**, about 25–120 MB per game (4–5 times smaller than BAR-Rewind's own files).
 - **Double-click or drag & drop** a replay that is ready (**↺ Rewind**), and it opens in Rewind. A replay
   that is not ready plays normally on double-click; on drag & drop the app asks whether to play it or
@@ -165,10 +170,17 @@ Off by default. When ticked, the app prepares your **10 newest replays** for Rew
 Rewind starts at once:
 
 - **One replay at a time**, at the **lowest CPU priority** – any other program gets the CPU first.
-- **Only while BAR is closed** and at least **6 GB of memory are free**.
-- **Paused, not lost:** when you start BAR or a replay, the preparation is frozen (it uses no CPU then and
-  keeps its progress) and goes on where it stopped when BAR is closed again. It is stopped instead if
-  you untick the box, start a Rewind yourself, close the app, or less than 2 GB of memory are left.
+- **Only when at least 6 GB of memory are free.**
+- **"also while BAR runs"** (second checkbox, on by default): it goes on while BAR is open – on a CPU core
+  of its own, so it does not slow BAR's main core – and a game you just played is usually ready for Rewind
+  a minute or two after it ended. A replay is only prepared once its file has not changed for 3 minutes
+  (BAR writes the replay of the game being played). It waits while a replay or game started from the app
+  is loading.
+- **With "also while BAR runs" off**, it only runs while BAR is closed: when you start BAR or a replay, the
+  preparation is frozen (it uses no CPU then and keeps its progress) and goes on where it stopped when BAR
+  is closed again.
+- **Stopped** if you untick the box, start a Rewind yourself, close the app, or less than 2 GB of memory
+  are left.
 - **Never touches your BAR folder:** it runs BAR in a folder of its own and only reads maps and games
   from BAR's folder.
 - **Skipped:** recordings that only contain the lobby (the game never started in them), and replays whose
@@ -185,7 +197,8 @@ app shows a warning when you tick the box – you can still switch it on.
 BAR-Rewind is a separate program by LuEklund and contributors, licensed under the
 [GPL-2.0](https://github.com/LuEklund/BAR-Rewind/blob/main/LICENSE). PRO Replay Player ships it in the
 folder `bar-rewind` (with its license and a `SOURCE.md`) and only starts it. The copy shipped here is
-changed: packed recordings, a work folder of its own, pausing, and the timeline's look. Its complete
+changed: packed recordings, a work folder of its own, pausing, playing while still preparing, and the
+timeline's look. Its complete
 source code, with these changes, is attached to every release as `BAR-Rewind-source.zip`.
 
 ## Linux

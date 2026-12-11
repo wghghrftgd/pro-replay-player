@@ -1448,6 +1448,10 @@ REWIND_FAILED = os.path.join(REWIND_OUT, 'failed.txt')
 IDLE_PRIORITY = 0x00000040              # IDLE_PRIORITY_CLASS: Windows runs it only when nothing else wants the CPU
 
 
+REWIND_BG_BAR_CFG = os.path.join(APP_DIR, 'rewind_background_bar.txt')
+REWIND_BG_SETTLE = 180                  # seconds a replay file must be unchanged: BAR writes the one being played
+
+
 def rewind_bg_enabled():
     return _read_text(REWIND_BG_CFG) == '1'
 
@@ -1455,6 +1459,19 @@ def rewind_bg_enabled():
 def set_rewind_bg(on):
     try:
         with open(REWIND_BG_CFG, 'w', encoding='utf-8') as f:
+            f.write('1' if on else '0')
+    except OSError:
+        pass
+
+
+def rewind_bg_with_bar():
+    """Whether the background preparation goes on while BAR runs (on unless switched off)."""
+    return _read_text(REWIND_BG_BAR_CFG) != '0'
+
+
+def set_rewind_bg_with_bar(on):
+    try:
+        with open(REWIND_BG_BAR_CFG, 'w', encoding='utf-8') as f:
             f.write('1' if on else '0')
     except OSError:
         pass
@@ -1587,6 +1604,11 @@ def rewind_bg_next():
     failed = _rewind_failed()
     for replay in newest_replays():
         if rewind_ready(replay) or os.path.basename(replay) in failed:
+            continue
+        try:
+            if time.time() - os.path.getmtime(replay) < REWIND_BG_SETTLE:
+                continue                # maybe still being recorded: a game in BAR right now
+        except OSError:
             continue
         if not replay_has_frames(replay):
             mark_rewind_failed(replay)

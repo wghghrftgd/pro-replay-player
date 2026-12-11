@@ -1360,15 +1360,23 @@ class MainWindow(QMainWindow):
                                         'the app can Rewind at once, without preparing it.')
         self.chk_rewind_bg = QCheckBox('Prepare Rewind in the background')
         self.chk_rewind_bg.setToolTip(
-            f'Prepares the {core.REWIND_BG_COUNT} newest replays for Rewind while BAR is closed, one at a time\n'
-            'and at the lowest priority, so Rewind starts at once.\n'
-            'Each takes a few minutes, about 2 CPU cores and up to 5 GB of memory.\n'
-            'Pauses while BAR runs and goes on afterwards.')
+            f'Prepares the {core.REWIND_BG_COUNT} newest replays for Rewind, one at a time and at the lowest\n'
+            'priority, so Rewind starts at once.\n'
+            'Each takes a minute or two, about 2 CPU cores and up to 5 GB of memory.')
         self.chk_rewind_bg.setChecked(core.rewind_bg_enabled())
+        self.chk_rewind_bg_bar = QCheckBox('also while BAR runs')
+        self.chk_rewind_bg_bar.setToolTip(
+            'Goes on preparing while BAR is open, so a replay is usually ready for Rewind\n'
+            'right after the game. It runs at the lowest priority on another CPU core;\n'
+            'it waits while a replay or game loads and stops when memory runs low.\n'
+            'Off: it pauses while BAR runs and goes on afterwards.')
+        self.chk_rewind_bg_bar.setChecked(core.rewind_bg_with_bar())
+        self.chk_rewind_bg_bar.setEnabled(self.chk_rewind_bg.isChecked())
         if not core.rewind_dir():
             self.btn_rewind.hide()
             self.btn_rewind_file.hide()
             self.chk_rewind_bg.hide()
+            self.chk_rewind_bg_bar.hide()
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 8, 0, 0)
         bar.setSpacing(6)
@@ -1376,6 +1384,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.btn_rewind_file)
         bar.addSpacing(18)
         bar.addWidget(self.chk_rewind_bg)
+        bar.addWidget(self.chk_rewind_bg_bar)
         bar.addStretch(1)
         bar.addWidget(self.btn_rewind)
         bar.addSpacing(4)
@@ -1482,6 +1491,7 @@ class MainWindow(QMainWindow):
         # events
         self.btn_play.clicked.connect(lambda: (flash(self.btn_play), self.play_selected_local()))
         self.chk_rewind_bg.toggled.connect(self.toggle_rewind_bg)
+        self.chk_rewind_bg_bar.toggled.connect(self.toggle_rewind_bg_bar)
         self.btn_rewind.clicked.connect(lambda: (flash(self.btn_rewind), self.play_selected_local(rewind=True)))
         self.list.itemDoubleClicked.connect(lambda *_: self.play_selected_auto())
         self.btn_folder.clicked.connect(self.open_folder)
@@ -1641,7 +1651,10 @@ class MainWindow(QMainWindow):
             details.append(f"step {st['step']} of {core.Progress.STEPS}")
         elif playing and self.rewind and not self.rewind['played']:
             st = self.rewind
-            text, pct, busy = f"Rewind: preparing {st['name']}", st['pct'], True
+            if st.get('live'):
+                text, pct, busy = f"Rewind: {st['name']} plays, the rest is being prepared", st['pct'], True
+            else:
+                text, pct, busy = f"Rewind: preparing {st['name']}", st['pct'], True
             details.append(st['text'])
         elif playing and self.starting:
             text, busy = f'Starting game: {self.running_name}', True
@@ -1890,6 +1903,8 @@ class MainWindow(QMainWindow):
                     state['lines'].append(line)
                     if line in ('parsed', 'cached'):
                         state['played'] = True
+                    elif line == 'playing while the rest is prepared':
+                        state['live'] = True        # BAR plays what is ready; the rest follows
                     else:
                         state['pct'], state['text'] = core.rewind_progress(line)
         threading.Thread(target=read, daemon=True).start()
@@ -1906,7 +1921,7 @@ class MainWindow(QMainWindow):
                     f'This PC has {total:.0f} GB of memory.\n\n'
                     'Preparing a replay for Rewind uses up to 5 GB of memory and about 2 CPU cores for a few '
                     'minutes. Other programs can get slow meanwhile.\n\n'
-                    'It only runs while BAR is closed, and stops when BAR or a replay is started.\n\n'
+                    'It runs at the lowest priority and stops when memory runs low.\n\n'
                     'Switch it on anyway?',
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                 if answer != QMessageBox.Yes:
@@ -1915,9 +1930,15 @@ class MainWindow(QMainWindow):
                     self.chk_rewind_bg.blockSignals(False)
                     return
         core.set_rewind_bg(on)
+        self.chk_rewind_bg_bar.setEnabled(on)
         self.bg_next_look = 0.0
         if not on:
             self.cancel_rewind_bg()
+        self.update_status()
+
+    def toggle_rewind_bg_bar(self, on):
+        core.set_rewind_bg_with_bar(on)
+        self.bg_next_look = 0.0
         self.update_status()
 
     def cancel_rewind_bg(self):
@@ -1934,8 +1955,13 @@ class MainWindow(QMainWindow):
             self.update_status()
 
     def rewind_bg_allowed(self):
-        busy = (self.running and self.running.poll() is None) or self.starting or self.play_queue
-        return self.chk_rewind_bg.isChecked() and not busy and not self.bar_seen and bool(Paths.data)
+        """Whether the background preparation may run now. "Also while BAR runs": it only waits while a
+        replay started here loads; otherwise anything BAR runs pauses it."""
+        if self.chk_rewind_bg_bar.isChecked():
+            busy = self.starting or self.play_queue
+        else:
+            busy = (self.running and self.running.poll() is None) or self.starting or self.play_queue or self.bar_seen
+        return self.chk_rewind_bg.isChecked() and not busy and bool(Paths.data)
 
     def rewind_bg_must_stop(self):
         """Not only frozen but stopped: switched off, a Rewind of its own (same work folder), or so little
