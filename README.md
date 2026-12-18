@@ -59,7 +59,7 @@ replay that is not prepared for Rewind, the app asks how to play it:
 
 **The buttons below the list:**
 
-![Buttons](docs/buttons-v2.png)
+![Buttons](docs/buttons-v3.png)
 
 | Button | What it does |
 |---|---|
